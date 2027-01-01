@@ -123,6 +123,11 @@ add_library(irods_morphekvg_core STATIC
     src/core/binary_key.cpp
     src/compiler/schema_tables.cpp
     src/compiler/dendron_query_compiler.cpp
+    src/catalog/catalog_store.cpp
+    src/catalog/catalog_entities.cpp
+    src/catalog/catalog_metadata_acl.cpp
+    src/catalog/catalog_query.cpp
+    src/catalog/catalog_dml.cpp
 )
 
 target_include_directories(irods_morphekvg_core PUBLIC
@@ -310,6 +315,10 @@ endmacro()
 add_morphekvg_test(test_core_models_and_fixture tests/test_core_models_and_fixture.cpp)
 add_morphekvg_test(test_dendron_compiler tests/test_dendron_compiler.cpp)
 add_morphekvg_test(test_z3_contradiction_short_circuit tests/test_z3_contradiction_short_circuit.cpp)
+add_morphekvg_test(test_catalog_entities_and_dml tests/test_catalog_entities_and_dml.cpp)
+add_morphekvg_test(test_property_index_avu_ranges tests/test_property_index_avu_ranges.cpp)
+add_morphekvg_test(test_dendron_pushdown_and_lens tests/test_dendron_pushdown_and_lens.cpp)
+add_morphekvg_test(test_subtree_walk_and_batch_delete tests/test_subtree_walk_and_batch_delete.cpp)
 
 # ============================================================================
 # CPack (.deb) Packaging Configuration
