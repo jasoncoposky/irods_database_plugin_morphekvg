@@ -121,10 +121,15 @@ endif()
 # ============================================================================
 add_library(irods_morphekvg_core STATIC
     src/core/binary_key.cpp
+    src/compiler/schema_tables.cpp
+    src/compiler/dendron_query_compiler.cpp
 )
 
 target_include_directories(irods_morphekvg_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_include_directories(irods_morphekvg_core SYSTEM PUBLIC
     "${IRODS_DIR}/lib/core/include"
     "${IRODS_BUILD_DIR}/lib/core/include"
     "${IRODS_DIR}/lib/api/include"
@@ -142,6 +147,7 @@ target_link_directories(irods_morphekvg_core PUBLIC
 
 target_link_libraries(irods_morphekvg_core PUBLIC
     morphekvg::engine
+    irods_common
     fmt::fmt
 )
 
@@ -160,6 +166,11 @@ endif()
 
 if(NOT MSVC)
     target_compile_options(irods_morphekvg_core PRIVATE -Wall -Wextra)
+    # Upstream iRODS genquery2_ast_types.hpp uses same-name fields/types (built under Clang 16);
+    # GCC 13+ enforces -Wchanges-meaning as an error on those third-party headers.
+    target_compile_options(irods_morphekvg_core PUBLIC
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-changes-meaning>
+    )
 endif()
 
 # ============================================================================
@@ -297,6 +308,8 @@ endmacro()
 
 # Registered Test Targets
 add_morphekvg_test(test_core_models_and_fixture tests/test_core_models_and_fixture.cpp)
+add_morphekvg_test(test_dendron_compiler tests/test_dendron_compiler.cpp)
+add_morphekvg_test(test_z3_contradiction_short_circuit tests/test_z3_contradiction_short_circuit.cpp)
 
 # ============================================================================
 # CPack (.deb) Packaging Configuration
