@@ -1,0 +1,7 @@
+build/
+build-*/
+*.deb
+compile_commands.json
+.cache/
+*.swp
+*~

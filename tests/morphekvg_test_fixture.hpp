@@ -1,0 +1,362 @@
+#pragma once
+
+#include <morphekvg/remote_client.hpp>
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <netinet/in.h>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+#ifdef MORPHEKVG_PLUGIN_SO
+#include "irods/irods_database_constants.hpp"
+#include "irods/irods_database_plugin.hpp"
+#endif
+
+#ifndef MORPHEKVG_SERVER_BIN
+#define MORPHEKVG_SERVER_BIN "./morphekvg_server"
+#endif
+
+namespace irods::morphekvg_test {
+
+/// Probe and return an ephemeral available localhost TCP port.
+[[nodiscard]] inline uint16_t pick_free_tcp_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        throw std::runtime_error(std::string("socket() failed: ") + std::strerror(errno));
+    }
+    int opt = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const int err = errno;
+        ::close(fd);
+        throw std::runtime_error(std::string("bind(127.0.0.1:0) failed: ") + std::strerror(err));
+    }
+
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        const int err = errno;
+        ::close(fd);
+        throw std::runtime_error(std::string("getsockname() failed: ") + std::strerror(err));
+    }
+
+    const uint16_t port = ntohs(addr.sin_port);
+    ::close(fd);
+    return port;
+}
+
+/// Manages a real ephemeral `morphekvg_server` subprocess with isolated temp DB directory.
+class MorphekvgServerProcess {
+public:
+    MorphekvgServerProcess() = default;
+
+    ~MorphekvgServerProcess() {
+        stop();
+    }
+
+    MorphekvgServerProcess(const MorphekvgServerProcess&) = delete;
+    MorphekvgServerProcess& operator=(const MorphekvgServerProcess&) = delete;
+
+    MorphekvgServerProcess(MorphekvgServerProcess&& other) noexcept
+        : pid_(other.pid_),
+          port_(other.port_),
+          cluster_id_(other.cluster_id_),
+          endpoint_(std::move(other.endpoint_)),
+          db_dir_(std::move(other.db_dir_)),
+          log_path_(std::move(other.log_path_)) {
+        other.pid_ = -1;
+        other.port_ = 0;
+        other.db_dir_.clear();
+        other.log_path_.clear();
+    }
+
+    MorphekvgServerProcess& operator=(MorphekvgServerProcess&& other) noexcept {
+        if (this != &other) {
+            stop();
+            pid_ = other.pid_;
+            port_ = other.port_;
+            cluster_id_ = other.cluster_id_;
+            endpoint_ = std::move(other.endpoint_);
+            db_dir_ = std::move(other.db_dir_);
+            log_path_ = std::move(other.log_path_);
+            other.pid_ = -1;
+            other.port_ = 0;
+            other.db_dir_.clear();
+            other.log_path_.clear();
+        }
+        return *this;
+    }
+
+    /// Spawn `morphekvg_server` on a free localhost port and poll `health()` until ready (up to 5s).
+    void start(uint32_t cluster_id = 1,
+               size_t threads = 4,
+               std::string bin_path = MORPHEKVG_SERVER_BIN) {
+        stop();
+
+        static std::atomic<uint64_t> s_seq{1};
+        const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
+        db_dir_ = "/tmp/morphekvg_plugin_test_" +
+                  std::to_string(static_cast<long long>(::getpid())) + "_" +
+                  std::to_string(seq);
+        log_path_ = db_dir_ + "/server.log";
+
+        std::error_code ec;
+        std::filesystem::remove_all(db_dir_, ec);
+        std::filesystem::create_directories(db_dir_, ec);
+        if (ec) {
+            throw std::runtime_error("Failed to create temp DB dir " + db_dir_ + ": " + ec.message());
+        }
+
+        cluster_id_ = cluster_id;
+        port_ = pick_free_tcp_port();
+        endpoint_ = "tcp://127.0.0.1:" + std::to_string(port_);
+
+        const std::string cid_str = std::to_string(cluster_id_);
+        const std::string threads_str = std::to_string(threads > 0 ? threads : 4);
+        const std::string data_dir = db_dir_ + "/db";
+
+        const pid_t child = ::fork();
+        if (child < 0) {
+            const int err = errno;
+            cleanup_temp_dir();
+            throw std::runtime_error(std::string("fork() failed: ") + std::strerror(err));
+        }
+
+        if (child == 0) {
+            const int log_fd = ::open(log_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (log_fd >= 0) {
+                (void)::dup2(log_fd, STDOUT_FILENO);
+                (void)::dup2(log_fd, STDERR_FILENO);
+                ::close(log_fd);
+            }
+
+            char* const argv[] = {
+                const_cast<char*>(bin_path.c_str()),
+                const_cast<char*>("--db"),
+                const_cast<char*>(data_dir.c_str()),
+                const_cast<char*>("--bind"),
+                const_cast<char*>(endpoint_.c_str()),
+                const_cast<char*>("--cluster-id"),
+                const_cast<char*>(cid_str.c_str()),
+                const_cast<char*>("--threads"),
+                const_cast<char*>(threads_str.c_str()),
+                nullptr,
+            };
+            ::execv(bin_path.c_str(), argv);
+            ::_exit(127);
+        }
+
+        pid_ = child;
+
+        // Poll RemoteClient::health(cluster_id) up to 5 seconds, failing fast on child exit.
+        morphekvg::RemoteClient probe;
+        probe.add_peer(cluster_id_, endpoint_);
+        probe.set_timeout_ms(200);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            int status = 0;
+            const pid_t w = ::waitpid(pid_, &status, WNOHANG);
+            if (w == pid_) {
+                pid_ = -1;
+                const std::string log_tail = read_log_contents();
+                std::ostringstream oss;
+                oss << "morphekvg_server (" << bin_path << ") exited early on " << endpoint_;
+                if (WIFEXITED(status)) {
+                    oss << " with exit code " << WEXITSTATUS(status);
+                } else if (WIFSIGNALED(status)) {
+                    oss << " due to signal " << WTERMSIG(status);
+                }
+                if (!log_tail.empty()) {
+                    oss << "\n--- server.log ---\n" << log_tail;
+                }
+                cleanup_temp_dir();
+                throw std::runtime_error(oss.str());
+            }
+
+            if (probe.health(cluster_id_)) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+
+        const std::string log_tail = read_log_contents();
+        stop();
+        std::ostringstream oss;
+        oss << "Timed out waiting 5s for morphekvg_server health() on " << endpoint_;
+        if (!log_tail.empty()) {
+            oss << "\n--- server.log ---\n" << log_tail;
+        }
+        throw std::runtime_error(oss.str());
+    }
+
+    /// Gracefully stop the server (SIGTERM -> 3s waitpid poll -> SIGKILL fallback) and delete temp dir.
+    void stop() noexcept {
+        if (pid_ > 0) {
+            (void)::kill(pid_, SIGTERM);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            bool exited = false;
+            int status = 0;
+            while (std::chrono::steady_clock::now() < deadline) {
+                const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+                if (r == pid_ || (r < 0 && errno == ECHILD)) {
+                    exited = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (!exited) {
+                (void)::kill(pid_, SIGKILL);
+                (void)::waitpid(pid_, &status, 0);
+            }
+            pid_ = -1;
+        }
+        cleanup_temp_dir();
+    }
+
+    [[nodiscard]] bool is_running() const noexcept { return pid_ > 0; }
+    [[nodiscard]] pid_t pid() const noexcept { return pid_; }
+    [[nodiscard]] uint16_t port() const noexcept { return port_; }
+    [[nodiscard]] uint32_t cluster_id() const noexcept { return cluster_id_; }
+    [[nodiscard]] const std::string& endpoint() const noexcept { return endpoint_; }
+    [[nodiscard]] const std::string& db_dir() const noexcept { return db_dir_; }
+
+private:
+    [[nodiscard]] std::string read_log_contents() const noexcept {
+        if (log_path_.empty()) return {};
+        std::ifstream ifs(log_path_);
+        if (!ifs.is_open()) return {};
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    }
+
+    void cleanup_temp_dir() noexcept {
+        if (!db_dir_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(db_dir_, ec);
+            db_dir_.clear();
+            log_path_.clear();
+        }
+    }
+
+    pid_t pid_ = -1;
+    uint16_t port_ = 0;
+    uint32_t cluster_id_ = 1;
+    std::string endpoint_;
+    std::string db_dir_;
+    std::string log_path_;
+};
+
+/// GTest fixture owning a real ephemeral `morphekvg_server` + connected `morphekvg::RemoteClient`.
+class MorphekvgCatalogFixture : public ::testing::Test {
+protected:
+    void SetUp() override {
+        server_.start(cluster_id_);
+        client_ = std::make_unique<morphekvg::RemoteClient>();
+        client_->add_peer(cluster_id_, server_.endpoint());
+        client_->set_timeout_ms(5000);
+        ASSERT_TRUE(client_->health(cluster_id_))
+            << "RemoteClient::health() failed against " << server_.endpoint();
+    }
+
+    void TearDown() override {
+        client_.reset();
+        server_.stop();
+    }
+
+    [[nodiscard]] morphekvg::RemoteClient& client() noexcept { return *client_; }
+    [[nodiscard]] const MorphekvgServerProcess& server() const noexcept { return server_; }
+    [[nodiscard]] uint32_t cluster_id() const noexcept { return cluster_id_; }
+
+    uint32_t cluster_id_ = 1;
+    MorphekvgServerProcess server_;
+    std::unique_ptr<morphekvg::RemoteClient> client_;
+};
+
+#ifdef MORPHEKVG_PLUGIN_SO
+/// GTest fixture owning a real ephemeral `morphekvg_server` + dlopen'd `libmorphekvg.so` plugin.
+class MorphekvgPluginFixture : public ::testing::Test {
+protected:
+    virtual std::string plugin_so_path() const {
+        return MORPHEKVG_PLUGIN_SO;
+    }
+
+    void SetUp() override {
+        server_.start(cluster_id_);
+
+        const char* prev = std::getenv("IRODS_MORPHEKVG_ENDPOINTS");
+        if (prev != nullptr) {
+            had_prev_endpoints_env_ = true;
+            prev_endpoints_env_ = prev;
+        }
+        ASSERT_EQ(::setenv("IRODS_MORPHEKVG_ENDPOINTS", server_.endpoint().c_str(), 1), 0);
+
+        const std::string so_path = plugin_so_path();
+        handle_ = ::dlopen(so_path.c_str(), RTLD_NOW);
+        ASSERT_NE(handle_, nullptr)
+            << "Failed to dlopen plugin '" << so_path << "': " << ::dlerror();
+
+        using factory_t = irods::database* (*)(const std::string&, const std::string&);
+        auto factory = reinterpret_cast<factory_t>(::dlsym(handle_, "plugin_factory"));
+        ASSERT_NE(factory, nullptr)
+            << "Failed to locate plugin_factory in '" << so_path << "': " << ::dlerror();
+
+        plugin_ = factory("morphekvg_test_inst", "morphekvg_test_ctx");
+        ASSERT_NE(plugin_, nullptr);
+    }
+
+    void TearDown() override {
+        if (plugin_ != nullptr) {
+            (void)plugin_->stop_operation();
+            delete plugin_;
+            plugin_ = nullptr;
+        }
+        if (handle_ != nullptr) {
+            ::dlclose(handle_);
+            handle_ = nullptr;
+        }
+        if (had_prev_endpoints_env_) {
+            (void)::setenv("IRODS_MORPHEKVG_ENDPOINTS", prev_endpoints_env_.c_str(), 1);
+        } else {
+            (void)::unsetenv("IRODS_MORPHEKVG_ENDPOINTS");
+        }
+        server_.stop();
+    }
+
+    uint32_t cluster_id_ = 1;
+    MorphekvgServerProcess server_;
+    void* handle_ = nullptr;
+    irods::database* plugin_ = nullptr;
+    bool had_prev_endpoints_env_ = false;
+    std::string prev_endpoints_env_;
+};
+#endif
+
+} // namespace irods::morphekvg_test

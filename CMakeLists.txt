@@ -1,0 +1,298 @@
+cmake_minimum_required(VERSION 3.24)
+project(irods_database_plugin_morphekvg VERSION 1.0.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Configurable sibling repository paths
+set(IRODS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../irods" CACHE PATH "Path to iRODS source tree")
+set(IRODS_BUILD_DIR "${IRODS_DIR}/build" CACHE PATH "Path to iRODS build directory")
+set(MORPHEKVG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekvg" CACHE PATH "Path to project_morphekvg repository")
+set(MORPHEKV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekv" CACHE PATH "Path to project_morphekv repository")
+set(MORPHE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphe" CACHE PATH "Path to project_morphe repository")
+set(DENDRON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron" CACHE PATH "Path to project_dendron repository")
+
+# Ensure tests and tools resolve local iRODS shared libraries under ctest without manual LD_LIBRARY_PATH
+list(APPEND CMAKE_BUILD_RPATH "${IRODS_BUILD_DIR}/lib" "${IRODS_BUILD_DIR}/server")
+
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+find_package(fmt REQUIRED)
+include(FetchContent)
+
+# Optional Z3 unsatisfiability short-circuit support
+pkg_check_modules(Z3 QUIET z3)
+set(_default_enable_z3 OFF)
+if(Z3_FOUND)
+    set(_default_enable_z3 ON)
+endif()
+option(MORPHEKVG_PLUGIN_ENABLE_Z3
+    "Enable Z3 unsatisfiability short-circuit in query compiler"
+    ${_default_enable_z3}
+)
+
+# Reuse cached xxHash source from sibling build if available (avoids redundant network clone)
+if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_XXHASH
+   AND EXISTS "${MORPHEKVG_DIR}/build/_deps/xxhash-src/cmake_unofficial/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_XXHASH
+        "${MORPHEKVG_DIR}/build/_deps/xxhash-src"
+        CACHE PATH "Reuse cached xxHash source" FORCE)
+endif()
+
+# ============================================================================
+# Critical Subproject Ordering (enables dendron_smt_z3 without modifying project_morphekvg)
+#   1. project_morphekv  -> defines morphe::morphe & morphekv::engine
+#   2. project_dendron   -> defines dendron_core, dendron_dialects, dendron_codec_lite3,
+#                           dendron_lens_lite3, and (when enabled) dendron_smt_z3
+#   3. project_morphekvg -> defines morphekvg::engine (sees dendron_lens_lite3 already exists)
+# ============================================================================
+
+# 1. Project MorpheKV
+if(NOT TARGET morphekv_engine)
+    if(NOT EXISTS "${MORPHEKV_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "project_morphekv not found at '${MORPHEKV_DIR}'. Set -DMORPHEKV_DIR=<path>.")
+    endif()
+    set(MORPHEKV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(MORPHE_DIR "${MORPHE_DIR}" CACHE PATH "" FORCE)
+    add_subdirectory("${MORPHEKV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_morphekv")
+endif()
+
+# 2. Project Dendron
+if(NOT TARGET dendron_lens_lite3)
+    if(NOT EXISTS "${DENDRON_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "project_dendron not found at '${DENDRON_DIR}'. Set -DDENDRON_DIR=<path>.")
+    endif()
+    set(DENDRON_BUILD_CLI OFF CACHE BOOL "" FORCE)
+    set(DENDRON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(DENDRON_ENABLE_Z3 ${MORPHEKVG_PLUGIN_ENABLE_Z3} CACHE BOOL "" FORCE)
+    set(LITE3CPP_DIR "${MORPHE_DIR}" CACHE PATH "" FORCE)
+    if(Z3_FOUND AND Z3_INCLUDE_DIRS)
+        list(GET Z3_INCLUDE_DIRS 0 _z3_inc_dir)
+        set(Z3_INCLUDE_DIR "${_z3_inc_dir}" CACHE PATH "" FORCE)
+    endif()
+    add_subdirectory("${DENDRON_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_dendron")
+endif()
+
+# 3. Project MorpheKVG
+if(NOT TARGET morphekvg_engine)
+    if(NOT EXISTS "${MORPHEKVG_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "project_morphekvg not found at '${MORPHEKVG_DIR}'. Set -DMORPHEKVG_DIR=<path>.")
+    endif()
+    set(MORPHEKVG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(MORPHEKVG_ENABLE_DENDRON_QUERY ON CACHE BOOL "" FORCE)
+    add_subdirectory("${MORPHEKVG_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_morphekvg")
+endif()
+
+# 4. Self-contained morphekvg_server executable (for tests and CPack packaging)
+if(NOT TARGET morphekvg_server)
+    if(NOT EXISTS "${MORPHEKVG_DIR}/src/server/morphekvg_server_main.cpp")
+        message(FATAL_ERROR "morphekvg_server_main.cpp not found under '${MORPHEKVG_DIR}/src/server'.")
+    endif()
+    add_executable(morphekvg_server
+        "${MORPHEKVG_DIR}/src/server/morphekvg_server_main.cpp"
+    )
+    target_link_libraries(morphekvg_server PRIVATE
+        morphekvg::engine
+        Threads::Threads
+    )
+    if(NOT MSVC)
+        target_compile_options(morphekvg_server PRIVATE
+            $<$<CONFIG:Release,RelWithDebInfo>:-O3>
+            -Wall
+            -Wextra
+        )
+    endif()
+endif()
+
+# ============================================================================
+# Core Static Library (irods_morphekvg_core)
+# ============================================================================
+add_library(irods_morphekvg_core STATIC
+    src/core/binary_key.cpp
+)
+
+target_include_directories(irods_morphekvg_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${IRODS_DIR}/lib/core/include"
+    "${IRODS_BUILD_DIR}/lib/core/include"
+    "${IRODS_DIR}/lib/api/include"
+    "${IRODS_DIR}/lib/filesystem/include"
+    "${IRODS_DIR}/server/core/include"
+    "${IRODS_DIR}/server/icat/include"
+    "${IRODS_DIR}/server/genquery2/include"
+    "${IRODS_BUILD_DIR}/server/genquery2/dsl"
+)
+
+target_link_directories(irods_morphekvg_core PUBLIC
+    "${IRODS_BUILD_DIR}/lib"
+    "${IRODS_BUILD_DIR}/server"
+)
+
+target_link_libraries(irods_morphekvg_core PUBLIC
+    morphekvg::engine
+    fmt::fmt
+)
+
+if(MORPHEKVG_PLUGIN_ENABLE_Z3)
+    if(TARGET dendron_smt_z3)
+        target_link_libraries(irods_morphekvg_core PUBLIC dendron_smt_z3)
+        target_compile_definitions(irods_morphekvg_core PUBLIC MORPHEKVG_PLUGIN_ENABLE_Z3=1)
+        message(STATUS "irods_database_plugin_morphekvg: Z3 unsatisfiability short-circuit ENABLED")
+    else()
+        message(FATAL_ERROR
+            "MORPHEKVG_PLUGIN_ENABLE_Z3=ON requested, but dendron_smt_z3 target was not built (check libz3 / z3++.h).")
+    endif()
+else()
+    message(STATUS "irods_database_plugin_morphekvg: Z3 unsatisfiability short-circuit DISABLED")
+endif()
+
+if(NOT MSVC)
+    target_compile_options(irods_morphekvg_core PRIVATE -Wall -Wextra)
+endif()
+
+# ============================================================================
+# Shared Database Plugin Target (libmorphekvg.so + libl3kvg.so compat symlink)
+# Guarded until Task 4 creates src/plugin/db_plugin.cpp.
+# ============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin/db_plugin.cpp")
+    add_library(irods_database_plugin_morphekvg SHARED
+        src/plugin/db_plugin.cpp
+        src/plugin/db_ops_lifecycle.cpp
+        src/plugin/db_ops_query.cpp
+        src/plugin/db_ops_dml.cpp
+    )
+    set_target_properties(irods_database_plugin_morphekvg PROPERTIES
+        PREFIX "lib"
+        OUTPUT_NAME "morphekvg"
+    )
+    target_compile_definitions(irods_database_plugin_morphekvg PRIVATE IRODS_SERVER)
+    target_link_libraries(irods_database_plugin_morphekvg PRIVATE
+        irods_morphekvg_core
+        morphekvg::engine
+        irods_common
+        irods_server
+        fmt::fmt
+        ${CMAKE_DL_LIBS}
+    )
+    if(NOT MSVC)
+        target_compile_options(irods_database_plugin_morphekvg PRIVATE -Wall -Wextra)
+    endif()
+
+    add_custom_command(TARGET irods_database_plugin_morphekvg POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E create_symlink
+            "libmorphekvg.so"
+            "${CMAKE_CURRENT_BINARY_DIR}/libl3kvg.so"
+        COMMENT "Creating compatibility symlink libl3kvg.so -> libmorphekvg.so"
+    )
+
+    install(TARGETS irods_database_plugin_morphekvg
+        LIBRARY DESTINATION lib/irods/plugins/database
+    )
+    install(CODE "
+        file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database\")
+        execute_process(
+            COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
+                libmorphekvg.so
+                \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database/libl3kvg.so\"
+        )
+    ")
+endif()
+
+install(TARGETS morphekvg_server
+    RUNTIME DESTINATION bin
+)
+
+# ============================================================================
+# GoogleTest Discovery & Test Macro
+# ============================================================================
+enable_testing()
+
+set(_morphekvg_gtest_main "")
+find_package(GTest QUIET)
+if(TARGET GTest::gtest_main)
+    set(_morphekvg_gtest_main GTest::gtest_main)
+elseif(TARGET gtest_main)
+    set(_morphekvg_gtest_main gtest_main)
+else()
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    if(EXISTS "${MORPHEKVG_DIR}/build/_deps/googletest-src/CMakeLists.txt")
+        add_subdirectory(
+            "${MORPHEKVG_DIR}/build/_deps/googletest-src"
+            "${CMAKE_CURRENT_BINARY_DIR}/googletest-build"
+            EXCLUDE_FROM_ALL
+        )
+    elseif(EXISTS "${MORPHEKVG_DIR}/build/_deps/gtest-src/CMakeLists.txt")
+        add_subdirectory(
+            "${MORPHEKVG_DIR}/build/_deps/gtest-src"
+            "${CMAKE_CURRENT_BINARY_DIR}/googletest-build"
+            EXCLUDE_FROM_ALL
+        )
+    else()
+        FetchContent_Declare(
+            googletest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG        v1.17.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(googletest)
+    endif()
+    if(TARGET GTest::gtest_main)
+        set(_morphekvg_gtest_main GTest::gtest_main)
+    else()
+        set(_morphekvg_gtest_main gtest_main)
+    endif()
+endif()
+
+macro(add_morphekvg_test name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE
+        irods_morphekvg_core
+        ${_morphekvg_gtest_main}
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_definitions(${name} PRIVATE
+        MORPHEKVG_SERVER_BIN="$<TARGET_FILE:morphekvg_server>"
+    )
+    add_dependencies(${name} morphekvg_server)
+    if(TARGET irods_database_plugin_morphekvg)
+        target_compile_definitions(${name} PRIVATE
+            MORPHEKVG_PLUGIN_SO="$<TARGET_FILE:irods_database_plugin_morphekvg>"
+            MORPHEKVG_COMPAT_PLUGIN_SO="${CMAKE_CURRENT_BINARY_DIR}/libl3kvg.so"
+        )
+        add_dependencies(${name} irods_database_plugin_morphekvg)
+    endif()
+    if(NOT MSVC)
+        target_compile_options(${name} PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME ${name} COMMAND ${name} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endmacro()
+
+# Registered Test Targets
+add_morphekvg_test(test_core_models_and_fixture tests/test_core_models_and_fixture.cpp)
+
+# ============================================================================
+# CPack (.deb) Packaging Configuration
+# ============================================================================
+set(CPACK_GENERATOR "DEB")
+set(CPACK_PACKAGE_NAME "irods-database-plugin-morphekvg")
+set(CPACK_PACKAGE_VENDOR "iRODS Consortium")
+set(CPACK_PACKAGE_CONTACT "iRODS Consortium <support@irods.org>")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "iRODS MorpheKVG + Dendron Graph Database Plugin")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_SET_DESTDIR ON)
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "iRODS Consortium <support@irods.org>")
+set(CPACK_DEBIAN_PACKAGE_SECTION "contrib/science")
+set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "irods-server (>= 5.1.0), irods-runtime (>= 5.1.0), libzmq5, libzstd1")
+set(CPACK_DEBIAN_PACKAGE_PROVIDES "irods-database-plugin-l3kvg")
+set(CPACK_DEBIAN_PACKAGE_REPLACES "irods-database-plugin-l3kvg")
+include(CPack)
