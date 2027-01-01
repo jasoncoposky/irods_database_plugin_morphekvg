@@ -2,7 +2,9 @@
 
 #include <morphekvg/remote_client.hpp>
 
+#ifndef MORPHEKVG_SERVER_PROCESS_ONLY
 #include <gtest/gtest.h>
+#endif
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -350,6 +352,7 @@ private:
     std::string log_path_;
 };
 
+#ifndef MORPHEKVG_SERVER_PROCESS_ONLY
 /// GTest fixture owning a real ephemeral `morphekvg_server` + connected `morphekvg::RemoteClient`.
 class MorphekvgCatalogFixture : public ::testing::Test {
 protected:
@@ -453,5 +456,6 @@ protected:
     std::string prev_endpoints_env_;
 };
 #endif
+#endif // !MORPHEKVG_SERVER_PROCESS_ONLY
 
 } // namespace irods::morphekvg_test

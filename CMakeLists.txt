@@ -338,6 +338,38 @@ add_morphekvg_plugin_test(test_e2e_lite3_zero_copy_benchmark tests/test_e2e_lite
 add_morphekvg_plugin_test(test_real_morphekvg_integration tests/test_real_morphekvg_integration.cpp)
 
 # ============================================================================
+# Standalone Real-Server Microbenchmark Executable
+# ============================================================================
+add_executable(bench_morphekvg_micro
+    benchmarks/bench_morphekvg_micro.cpp
+)
+target_include_directories(bench_morphekvg_micro PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(bench_morphekvg_micro PRIVATE
+    irods_morphekvg_core
+    irods_common
+    irods_server
+    ${CMAKE_DL_LIBS}
+)
+target_compile_definitions(bench_morphekvg_micro PRIVATE
+    MORPHEKVG_SERVER_PROCESS_ONLY=1
+    MORPHEKVG_SERVER_BIN="$<TARGET_FILE:morphekvg_server>"
+    MORPHEKVG_PLUGIN_SO="$<TARGET_FILE:irods_database_plugin_morphekvg>"
+)
+add_dependencies(bench_morphekvg_micro
+    morphekvg_server
+    irods_database_plugin_morphekvg
+)
+if(NOT MSVC)
+    target_compile_options(bench_morphekvg_micro PRIVATE
+        $<$<CONFIG:Release,RelWithDebInfo>:-O3>
+        -Wall
+        -Wextra
+    )
+endif()
+
+# ============================================================================
 # CPack (.deb) Packaging Configuration
 # ============================================================================
 set(CPACK_GENERATOR "DEB")

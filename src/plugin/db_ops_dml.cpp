@@ -1139,8 +1139,14 @@ irods::error db_mod_coll_op(irods::plugin_context& ctx, collInfo_t* info) {
             if (usid == 0) {
                 return ERROR(CAT_NO_ACCESS_PERMISSION, "Unknown user: " + caller);
             }
-            const std::string_view req_perm =
-                (info->collInheritance[0] != '\0') ? "own" : "modify_object";
+            bool modifying_inheritance = (info->collInheritance[0] != '\0');
+            for (int i = 0; !modifying_inheritance && i < info->condInput.len; ++i) {
+                if (canonicalize_coll_update_key(safe_string(info->condInput.keyWord[i])) ==
+                    "inheritance") {
+                    modifying_inheritance = true;
+                }
+            }
+            const std::string_view req_perm = modifying_inheritance ? "own" : "modify_object";
             bool allowed = false;
             auto perr = store->check_permission(usid, coll_sid, req_perm, allowed, true);
             if (!perr.ok()) {

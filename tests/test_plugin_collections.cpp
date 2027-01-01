@@ -80,4 +80,58 @@ TEST_F(PluginCollectionsTest, RegModRenameDelAndNonEmptyRejection) {
     EXPECT_EQ(call_op(irods::DATABASE_OP_DEL_COLL, &del_empty).code(), CAT_UNKNOWN_COLLECTION);
 }
 
+TEST_F(PluginCollectionsTest, ModCollCondInputInheritanceRequiresOwnPermission) {
+    ASSERT_TRUE(register_user("alice", "rodsuser").ok());
+    ASSERT_TRUE(register_collection("/tempZone/home/rods/inhTest").ok());
+
+    // Grant alice write (modify_object), NOT own
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_MOD_ACCESS_CONTROL,
+                        0,
+                        "write",
+                        "alice",
+                        "tempZone",
+                        "/tempZone/home/rods/inhTest")
+                    .ok());
+
+    rsComm_t alice_comm = make_user_comm("alice");
+
+    // Non-inheritance condInput update succeeds with write permission
+    {
+        collInfo_t ci{};
+        std::strncpy(ci.collName, "/tempZone/home/rods/inhTest", MAX_NAME_LEN - 1);
+        addKeyVal(&ci.condInput, "collComments", "updated-by-writer");
+        auto err = call_op_comm(&alice_comm, irods::DATABASE_OP_MOD_COLL, &ci);
+        clearKeyVal(&ci.condInput);
+        EXPECT_TRUE(err.ok()) << err.result();
+    }
+
+    // All three inheritance condInput keys must require "own" permission
+    for (const char* key : {"collectionInheritance", "collInheritance", "inheritance"}) {
+        collInfo_t ci{};
+        std::strncpy(ci.collName, "/tempZone/home/rods/inhTest", MAX_NAME_LEN - 1);
+        addKeyVal(&ci.condInput, key, "1");
+        auto err = call_op_comm(&alice_comm, irods::DATABASE_OP_MOD_COLL, &ci);
+        clearKeyVal(&ci.condInput);
+        EXPECT_EQ(err.code(), CAT_NO_ACCESS_PERMISSION)
+            << "Key '" << key << "' must require own permission";
+    }
+
+    // Grant alice own -> inheritance condInput update now succeeds
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_MOD_ACCESS_CONTROL,
+                        0,
+                        "own",
+                        "alice",
+                        "tempZone",
+                        "/tempZone/home/rods/inhTest")
+                    .ok());
+    {
+        collInfo_t ci{};
+        std::strncpy(ci.collName, "/tempZone/home/rods/inhTest", MAX_NAME_LEN - 1);
+        addKeyVal(&ci.condInput, "collectionInheritance", "1");
+        auto err = call_op_comm(&alice_comm, irods::DATABASE_OP_MOD_COLL, &ci);
+        clearKeyVal(&ci.condInput);
+        EXPECT_TRUE(err.ok()) << err.result();
+    }
+}
+
 } // namespace
