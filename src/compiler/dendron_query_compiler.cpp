@@ -1,4 +1,5 @@
 #include "irods/morphekvg/dendron_query_compiler.hpp"
+#include "irods/morphekvg/catalog_models.hpp"
 
 #include "morphekvg/dendron_query.hpp"
 #include "morphekvg/rpc_protocol.hpp"
@@ -35,10 +36,12 @@ namespace {
 using namespace morphe::literals;
 namespace gq2 = irods::experimental::genquery2;
 
-constexpr size_t kMaxTraversalSteps = morphekvg::dendron_detail::kMaxSteps; // 16
+constexpr size_t kMaxTraversalSteps = morphekvg::dendron_detail::kMaxSteps;         // 16
+constexpr size_t kMaxInlineAliases = morphekvg::dendron_detail::kMaxInlineAliases;  // 16
 constexpr size_t kMaxLogicChunkArity = 256;
 constexpr uint32_t kMaxZ3AstNodes = 256;
 constexpr unsigned kZ3TimeoutMs = 25u;
+constexpr int64_t kMaxExactDoubleInt = 1LL << 53; // 9007199254740992LL
 
 // ============================================================================
 // Frozen Schema OpId Caches
@@ -223,8 +226,20 @@ std::optional<int64_t> try_parse_i64(std::string_view sv) noexcept {
     return val;
 }
 
+std::optional<uint64_t> try_parse_u64(std::string_view sv) noexcept {
+    if (sv.empty() || sv.front() < '0' || sv.front() > '9') {
+        return std::nullopt;
+    }
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 10);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+        return std::nullopt;
+    }
+    return val;
+}
+
 std::optional<size_t> try_parse_size(std::string_view sv) noexcept {
-    if (sv.empty()) {
+    if (sv.empty() || sv.front() < '0' || sv.front() > '9') {
         return std::nullopt;
     }
     size_t val = 0;
@@ -233,6 +248,24 @@ std::optional<size_t> try_parse_size(std::string_view sv) noexcept {
         return std::nullopt;
     }
     return val;
+}
+
+std::string_view access_owner_entity_for_column(std::string_view upper) noexcept {
+    if ((upper.starts_with("DATA_ACCESS_") && upper != "DATA_ACCESS_TIME") ||
+        upper == "DATA_TOKEN_NAMESPACE") {
+        return "DataObject";
+    }
+    if (upper.starts_with("COLL_ACCESS_") || upper == "COLL_COLL_ACCESS_COLL_ID" ||
+        upper == "COLL_TOKEN_NAMESPACE") {
+        return "Collection";
+    }
+    if (upper.starts_with("RESC_ACCESS_") || upper == "RESC_TOKEN_NAMESPACE") {
+        return "Resource";
+    }
+    if (upper.starts_with("MSRVC_ACCESS_") || upper == "MSRVC_TOKEN_NAMESPACE") {
+        return "MSRVC";
+    }
+    return {};
 }
 
 std::string normalize_coll_path(std::string_view raw) {
@@ -349,6 +382,7 @@ struct SelectAnalysis {
     std::vector<std::string> ordered_entities;
     std::unordered_set<std::string> entity_set;
     std::string avu_target_entity;
+    std::string access_owner_entity;
 
     void add_entity(std::string_view et) {
         if (et.empty()) {
@@ -416,10 +450,19 @@ void collect_expr_refs(const dendron::AstModule& mod,
             !avu_target.empty()) {
             if (out.avu_target_entity.empty()) {
                 out.avu_target_entity = std::string(avu_target);
+            } else if (out.avu_target_entity != avu_target) {
+                throw std::invalid_argument(
+                    "Query cannot mix AVU metadata columns for different target entities ('" +
+                    out.avu_target_entity + "' and '" + std::string(avu_target) + "')");
             }
             if (avu_target == "DataObject") out.has_data_object_ref = true;
             if (avu_target == "Collection") out.has_coll_only_ref = true;
             if (avu_target == "User") out.has_user_ref = true;
+        }
+
+        if (const std::string_view access_owner = access_owner_entity_for_column(upper);
+            !access_owner.empty() && out.access_owner_entity.empty()) {
+            out.access_owner_entity = std::string(access_owner);
         }
 
         if (gm->entity_type == "Metadata" && !in_where) {
@@ -465,14 +508,27 @@ void collect_resolved_entities(const dendron::AstModule& mod,
     if (op == ids.gq_col) {
         const std::string_view col_name = get_str_attr(node, "name");
         const std::string upper = ascii_to_upper(col_name);
-        if (upper.starts_with("DATA_ACCESS_") && upper != "DATA_ACCESS_TIME" &&
-            upper != "DATA_ACCESS_DATA_ID") {
+        if (const std::string_view avu_target = avu_target_entity_for_column(upper);
+            !avu_target.empty()) {
+            out.add_entity(avu_target);
+        }
+        if ((upper.starts_with("DATA_ACCESS_") && upper != "DATA_ACCESS_TIME" &&
+             upper != "DATA_ACCESS_DATA_ID") ||
+            upper == "DATA_TOKEN_NAMESPACE") {
             out.add_entity("DataObject");
             out.add_entity("Access");
-        } else if (upper.starts_with("COLL_ACCESS_") && upper != "COLL_ACCESS_COLL_ID" &&
-                   upper != "COLL_COLL_ACCESS_COLL_ID") {
+        } else if ((upper.starts_with("COLL_ACCESS_") && upper != "COLL_ACCESS_COLL_ID" &&
+                    upper != "COLL_COLL_ACCESS_COLL_ID") ||
+                   upper == "COLL_TOKEN_NAMESPACE") {
             out.add_entity("Collection");
             out.add_entity("CollAccess");
+        } else if ((upper.starts_with("RESC_ACCESS_") && upper != "RESC_ACCESS_RESC_ID") ||
+                   upper == "RESC_TOKEN_NAMESPACE") {
+            out.add_entity("Resource");
+            out.add_entity("Access");
+        } else if (upper.starts_with("MSRVC_ACCESS_") || upper == "MSRVC_TOKEN_NAMESPACE") {
+            out.add_entity("MSRVC");
+            out.add_entity("Access");
         }
         const ResolvedCol rc = out.resolve(col_name);
         out.add_entity(rc.alias);
@@ -589,12 +645,10 @@ SubtreeMatch try_match_subtree_term(const dendron::AstModule& mod,
 struct AvuSeedCandidate {
     bool valid = false;
     bool range_unsat = false;
-    bool is_numeric_range = false;
     std::string target_entity;
     std::string scope;
     morphekvg::PropertyQuery query;
     std::vector<dendron::NodeId> satisfied_nodes;
-    std::vector<dendron::NodeId> numeric_val_nodes;
 };
 
 AvuSeedCandidate try_extract_avu_seed(const dendron::AstModule& mod,
@@ -711,7 +765,8 @@ AvuSeedCandidate try_extract_avu_seed(const dendron::AstModule& mod,
                     pfx.remove_suffix(1);
                 }
                 if (!pfx.empty() && pfx.find('%') == std::string_view::npos &&
-                    pfx.find('_') == std::string_view::npos && !t.has_prefix) {
+                    pfx.find('_') == std::string_view::npos &&
+                    pfx.find(':') == std::string_view::npos && !t.has_prefix) {
                     t.has_prefix = true;
                     t.prefix_val.assign(pfx);
                     t.prefix_node = tid;
@@ -722,8 +777,7 @@ AvuSeedCandidate try_extract_avu_seed(const dendron::AstModule& mod,
                    term.children().size() == 2) {
             const dendron::NodeView rhs(&mod, term.children()[1]);
             if (rhs.op() == ids.lit_str) {
-                if (const auto num = morphekvg::PropertyIndex::try_parse_double(
-                        get_str_attr(rhs, "value"))) {
+                if (const auto num = try_parse_strict_double(get_str_attr(rhs, "value"))) {
                     if (op == ids.cmp_gt || op == ids.cmp_gte) {
                         const bool inc = (op == ids.cmp_gte);
                         if (!t.has_num_min || *num > t.num_min ||
@@ -745,8 +799,8 @@ AvuSeedCandidate try_extract_avu_seed(const dendron::AstModule& mod,
                 }
             }
         } else if (op == ids.gq_between && !get_bool_attr(term, "negated", false)) {
-            const auto lo = morphekvg::PropertyIndex::try_parse_double(get_str_attr(term, "low"));
-            const auto hi = morphekvg::PropertyIndex::try_parse_double(get_str_attr(term, "high"));
+            const auto lo = try_parse_strict_double(get_str_attr(term, "low"));
+            const auto hi = try_parse_strict_double(get_str_attr(term, "high"));
             if (lo.has_value() && hi.has_value()) {
                 if (!t.has_num_min || *lo > t.num_min) {
                     t.has_num_min = true;
@@ -796,7 +850,6 @@ AvuSeedCandidate try_extract_avu_seed(const dendron::AstModule& mod,
         }
         if (has_num_range) {
             cand.valid = true;
-            cand.is_numeric_range = true;
             if (t.has_num_min && t.has_num_max) {
                 cand.query.op = morphekvg::PropertyOp::Between;
                 cand.query.num_min = t.num_min;
@@ -817,7 +870,6 @@ AvuSeedCandidate try_extract_avu_seed(const dendron::AstModule& mod,
             cand.satisfied_nodes.push_back(t.attr_node);
             for (const dendron::NodeId nid : t.num_nodes) {
                 cand.satisfied_nodes.push_back(nid);
-                cand.numeric_val_nodes.push_back(nid);
             }
             return cand;
         }
@@ -869,6 +921,16 @@ public:
         const auto schema = morphekvg::morphekvg_row_schema();
         auto vr = dendron::Validator::validate(mod, *schema);
         if (!vr.ok()) {
+            const bool is_user_limit = std::any_of(
+                vr.diagnostics.begin(), vr.diagnostics.end(), [](const dendron::Diagnostic& d) {
+                    return d.code == dendron::ErrorCode::DepthLimitExceeded ||
+                           d.code == dendron::ErrorCode::NodeLimitExceeded;
+                });
+            if (is_user_limit) {
+                throw std::invalid_argument(
+                    "WHERE predicate exceeds Dendron AST limits: " +
+                    format_diag_error(vr.diagnostics, "limit exceeded"));
+            }
             throw std::runtime_error("Internal compiler error: invalid morphekvg.row@1 predicate: " +
                                      format_diag_error(vr.diagnostics, "validation failed"));
         }
@@ -890,7 +952,7 @@ private:
                     .attr("value", dendron::Value::from_i64(*iv))
                     .build();
             }
-            if (auto fv = morphekvg::PropertyIndex::try_parse_double(raw)) {
+            if (auto fv = try_parse_strict_double(raw)) {
                 return builder_.node(rids_.lit_f64, dendron::NodeCategory::Expr)
                     .attr("value", dendron::Value::from_f64(*fv))
                     .build();
@@ -898,6 +960,22 @@ private:
         }
         return builder_.node(rids_.lit_str, dendron::NodeCategory::Expr)
             .attr("value", dendron::Value::from_string_view(raw))
+            .build();
+    }
+
+    static bool is_meta_value_col(const ResolvedCol& rc) noexcept {
+        return rc.is_meta && rc.field == "v";
+    }
+
+    dendron::NodeId emit_meta_vn_not_null(const ResolvedCol& rc) {
+        const ResolvedCol vn_rc{rc.alias, "vn", true, true};
+        const dendron::NodeId vn_field = emit_field(vn_rc);
+        const dendron::NodeId is_null_id =
+            builder_.node(rids_.row_is_null, dendron::NodeCategory::Expr)
+                .child(vn_field)
+                .build();
+        return builder_.node(rids_.logic_not, dendron::NodeCategory::Expr)
+            .child(is_null_id)
             .build();
     }
 
@@ -952,7 +1030,12 @@ private:
     }
 
     ResolvedCol resolve_lhs(dendron::NodeView lhs_node) const {
-        const std::string_view col_name = extract_col_name_from_expr(src_, lhs_node, iids_);
+        lhs_node = unwrap_group(src_, lhs_node, iids_);
+        if (!lhs_node.valid() || lhs_node.op() != iids_.gq_col) {
+            throw std::invalid_argument(
+                "WHERE predicate LHS must be a direct column reference (functions are not supported)");
+        }
+        const std::string_view col_name = get_str_attr(lhs_node, "name");
         if (col_name.empty()) {
             throw std::invalid_argument("WHERE predicate LHS must reference a column");
         }
@@ -1006,6 +1089,28 @@ private:
             }
             const ResolvedCol rc = resolve_lhs(dendron::NodeView(&src_, children[0]));
             const std::string_view rhs_str = get_str_attr(dendron::NodeView(&src_, children[1]), "value");
+            const bool is_ordered_cmp =
+                (op == iids_.cmp_lt || op == iids_.cmp_lte || op == iids_.cmp_gt || op == iids_.cmp_gte);
+            if (is_ordered_cmp && is_meta_value_col(rc)) {
+                if (const auto num = try_parse_strict_double(rhs_str)) {
+                    const ResolvedCol vn_rc{rc.alias, "vn", true, true};
+                    const dendron::NodeId not_null_id = emit_meta_vn_not_null(rc);
+                    const dendron::NodeId lhs_id = emit_field(vn_rc);
+                    const dendron::NodeId rhs_id =
+                        builder_.node(rids_.lit_f64, dendron::NodeCategory::Expr)
+                            .attr("value", dendron::Value::from_f64(*num))
+                            .build();
+                    const dendron::NodeId cmp_id =
+                        builder_.node(row_cmp, dendron::NodeCategory::Expr)
+                            .child(lhs_id)
+                            .child(rhs_id)
+                            .build();
+                    return builder_.node(rids_.logic_all_of, dendron::NodeCategory::Expr)
+                        .child(not_null_id)
+                        .child(cmp_id)
+                        .build();
+                }
+            }
             const dendron::NodeId lhs_id = emit_field(rc);
             const dendron::NodeId rhs_id = emit_typed_literal(rhs_str, rc.is_numeric);
             return builder_.node(row_cmp, dendron::NodeCategory::Expr)
@@ -1038,6 +1143,48 @@ private:
             const std::string_view low = get_str_attr(node, "low");
             const std::string_view high = get_str_attr(node, "high");
             const bool negated = get_bool_attr(node, "negated", false);
+
+            if (is_meta_value_col(rc)) {
+                const auto lo = try_parse_strict_double(low);
+                const auto hi = try_parse_strict_double(high);
+                if (lo.has_value() && hi.has_value()) {
+                    const ResolvedCol vn_rc{rc.alias, "vn", true, true};
+                    const dendron::NodeId not_null_id = emit_meta_vn_not_null(rc);
+
+                    const dendron::NodeId f_lo = emit_field(vn_rc);
+                    const dendron::NodeId lit_lo =
+                        builder_.node(rids_.lit_f64, dendron::NodeCategory::Expr)
+                            .attr("value", dendron::Value::from_f64(*lo))
+                            .build();
+                    const dendron::NodeId gte_id =
+                        builder_.node(rids_.cmp_gte, dendron::NodeCategory::Expr)
+                            .child(f_lo)
+                            .child(lit_lo)
+                            .build();
+
+                    const dendron::NodeId f_hi = emit_field(vn_rc);
+                    const dendron::NodeId lit_hi =
+                        builder_.node(rids_.lit_f64, dendron::NodeCategory::Expr)
+                            .attr("value", dendron::Value::from_f64(*hi))
+                            .build();
+                    const dendron::NodeId lte_id =
+                        builder_.node(rids_.cmp_lte, dendron::NodeCategory::Expr)
+                            .child(f_hi)
+                            .child(lit_hi)
+                            .build();
+
+                    const dendron::NodeId range_id =
+                        builder_.node(rids_.logic_all_of, dendron::NodeCategory::Expr)
+                            .child(gte_id)
+                            .child(lte_id)
+                            .build();
+                    const dendron::NodeId cmp_part = wrap_not_if(range_id, negated);
+                    return builder_.node(rids_.logic_all_of, dendron::NodeCategory::Expr)
+                        .child(not_null_id)
+                        .child(cmp_part)
+                        .build();
+                }
+            }
 
             // Emit two distinct field nodes to guarantee strict tree structure (no shared NodeId).
             const dendron::NodeId f_lo = emit_field(rc);
@@ -1126,8 +1273,12 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
         const auto schema = morphekvg::morphekvg_row_schema();
         const RowOpIds& rids = row_ops();
 
-        enum class FieldSort : uint8_t { Unknown = 0, Int = 1, Real = 2, String = 3, Conflict = 4 };
-        std::unordered_map<std::string, FieldSort> field_sorts;
+        enum class FieldSort : uint8_t { Unknown = 0, Real = 1, String = 2, Conflict = 3 };
+        struct FieldInfo {
+            FieldSort sort = FieldSort::Unknown;
+            bool has_f64 = false;
+        };
+        std::unordered_map<std::string, FieldInfo> field_info;
 
         auto make_field_key = [](dendron::NodeView fnode) -> std::string {
             const std::string_view alias = get_str_attr(fnode, "alias");
@@ -1143,14 +1294,12 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
         auto merge_sort = [](FieldSort cur, FieldSort incoming) -> FieldSort {
             if (cur == FieldSort::Unknown) return incoming;
             if (cur == incoming) return cur;
-            if ((cur == FieldSort::Int && incoming == FieldSort::Real) ||
-                (cur == FieldSort::Real && incoming == FieldSort::Int)) {
-                return FieldSort::Real;
-            }
             return FieldSort::Conflict;
         };
 
-        // Pre-scan comparisons to infer exact Z3 sort per field; fail-open on mixed/ambiguous sorts.
+        // Pre-scan comparisons to infer Z3 sort per field; fail-open on mixed/ambiguous sorts.
+        // All numeric fields use Z3 Real sort (never Int) so float-capable fields like
+        // SLD_LOAD_FACTOR > 1 AND < 2 remain SAT.
         for (size_t i = 0; i < pred_mod.nodes.size(); ++i) {
             const dendron::NodeView nv(&pred_mod, static_cast<dendron::NodeId>(i));
             const dendron::OpId op = nv.op();
@@ -1165,15 +1314,25 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                 continue;
             }
             FieldSort rhs_sort = FieldSort::Unknown;
-            if (rhs.op() == rids.lit_i64) rhs_sort = FieldSort::Int;
-            else if (rhs.op() == rids.lit_f64) rhs_sort = FieldSort::Real;
-            else if (rhs.op() == rids.lit_str) rhs_sort = FieldSort::String;
-            else return false;
+            bool rhs_is_f64 = false;
+            if (rhs.op() == rids.lit_i64) {
+                rhs_sort = FieldSort::Real;
+            } else if (rhs.op() == rids.lit_f64) {
+                rhs_sort = FieldSort::Real;
+                rhs_is_f64 = true;
+            } else if (rhs.op() == rids.lit_str) {
+                rhs_sort = FieldSort::String;
+            } else {
+                return false;
+            }
 
             const std::string fkey = make_field_key(lhs);
-            auto& slot = field_sorts[fkey];
-            slot = merge_sort(slot, rhs_sort);
-            if (slot == FieldSort::Conflict) {
+            auto& slot = field_info[fkey];
+            slot.sort = merge_sort(slot.sort, rhs_sort);
+            if (rhs_is_f64) {
+                slot.has_f64 = true;
+            }
+            if (slot.sort == FieldSort::Conflict) {
                 return false;
             }
         }
@@ -1186,11 +1345,10 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                 const dendron::OpId op = node.op();
                 if (op == rids.row_field) {
                     const std::string fkey = make_field_key(node);
-                    auto it = field_sorts.find(fkey);
-                    const FieldSort fs = (it != field_sorts.end()) ? it->second : FieldSort::String;
+                    const auto it = field_info.find(fkey);
+                    const FieldSort fs =
+                        (it != field_info.end()) ? it->second.sort : FieldSort::String;
                     switch (fs) {
-                        case FieldSort::Int:
-                            return dendron::smt::LowerResult::success(ctx.int_var(fkey));
                         case FieldSort::Real:
                             return dendron::smt::LowerResult::success(ctx.real_var(fkey));
                         case FieldSort::String:
@@ -1199,7 +1357,7 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                             return dendron::smt::LowerResult::failure(node.id(), "ambiguous field sort");
                     }
                 }
-                // Sound over-approximation for LIKE / IS NULL / ctx_field / has_edge:
+                // Sound over-approximation for LIKE / IS NULL / has_edge:
                 // replace with a fresh unconstrained boolean variable per AST node.
                 // If the relaxed formula is UNSAT, the original formula is provably UNSAT.
                 if (op == rids.row_like || op == rids.row_is_null || op == rids.row_has_edge) {
@@ -1210,7 +1368,7 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                 return dendron::smt::LowerResult::failure(node.id(), "unsupported row op for Z3");
             });
 
-        const auto is_meta_value_ordered_cmp = [&](dendron::NodeView node) -> bool {
+        const auto is_string_ordered_cmp = [&](dendron::NodeView node) -> bool {
             const dendron::OpId op = node.op();
             if ((op != rids.cmp_lt && op != rids.cmp_lte && op != rids.cmp_gt &&
                  op != rids.cmp_gte) ||
@@ -1218,22 +1376,62 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                 return false;
             }
             const dendron::NodeView lhs(&pred_mod, node.children()[0]);
-            return lhs.op() == rids.row_field &&
-                   get_str_attr(lhs, "alias") == "Metadata" &&
-                   get_str_attr(lhs, "name") == "v";
+            const dendron::NodeView rhs(&pred_mod, node.children()[1]);
+            if (rhs.op() == rids.lit_str) {
+                return true;
+            }
+            if (lhs.op() == rids.row_field) {
+                const auto it = field_info.find(make_field_key(lhs));
+                if (it == field_info.end() || it->second.sort == FieldSort::String) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const auto is_large_i64_mixed_cmp = [&](dendron::NodeView node) -> bool {
+            const dendron::OpId op = node.op();
+            const bool is_cmp = (op == rids.cmp_eq || op == rids.cmp_neq || op == rids.cmp_lt ||
+                                 op == rids.cmp_lte || op == rids.cmp_gt || op == rids.cmp_gte);
+            if (!is_cmp || node.children().size() != 2) {
+                return false;
+            }
+            const dendron::NodeView lhs(&pred_mod, node.children()[0]);
+            const dendron::NodeView rhs(&pred_mod, node.children()[1]);
+            if (lhs.op() != rids.row_field || rhs.op() != rids.lit_i64) {
+                return false;
+            }
+            const auto it = field_info.find(make_field_key(lhs));
+            if (it == field_info.end() || !it->second.has_f64) {
+                return false;
+            }
+            const dendron::AttrEntry* val_attr = rhs.find_attr("value");
+            if (val_attr == nullptr || val_attr->value.type_id() != dendron::kTypeInt64) {
+                return false;
+            }
+            const int64_t iv = val_attr->value.as_i64();
+            return iv > kMaxExactDoubleInt || iv < -kMaxExactDoubleInt;
         };
 
         auto lower_pred_node = [&](auto&& self, dendron::NodeId nid) -> dendron::smt::LowerResult {
             const dendron::NodeView nv(&pred_mod, nid);
             const dendron::OpId op = nv.op();
 
-            // Ordered comparisons on untyped AVU string values (`Metadata.v`) follow numeric
-            // PropertyIndex semantics, NOT lexicographic string order (e.g. "20" < "100" is SAT).
-            // Over-approximate them as unconstrained booleans here; contradictory AVU numeric
-            // ranges are caught separately by `avu_cand.range_unsat`.
-            if (is_meta_value_ordered_cmp(nv)) {
+            // Over-approximate ordered comparisons on String fields as unconstrained fresh booleans
+            // to match BytecodeVM's `Null < ""` semantics (preventing false UNSAT on e.g.
+            // `DATA_COMMENTS < ''`), while still catching string equality/inequality contradictions.
+            if (is_string_ordered_cmp(nv)) {
                 lctx.mark_uninterpreted();
-                const std::string uvar = "__uninterp_meta_" + std::to_string(nid);
+                const std::string uvar = "__uninterp_str_ord_" + std::to_string(nid);
+                return dendron::smt::LowerResult::success(lctx.bool_var(uvar), true);
+            }
+
+            // Over-approximate comparisons involving i64 literals outside exact IEEE-754 double
+            // precision (|v| > 2^53) on fields that also compare against f64 literals, matching
+            // BytecodeVM's i64->f64 mixed comparison rounding.
+            if (is_large_i64_mixed_cmp(nv)) {
+                lctx.mark_uninterpreted();
+                const std::string uvar = "__uninterp_i64_f64_" + std::to_string(nid);
                 return dendron::smt::LowerResult::success(lctx.bool_var(uvar), true);
             }
 
@@ -1530,8 +1728,12 @@ void collect_dml_conditions(const dendron::AstModule& mod,
     if (children.empty()) {
         throw std::invalid_argument("DML WHERE predicate missing LHS column");
     }
-    const std::string_view col_name =
-        extract_col_name_from_expr(mod, dendron::NodeView(&mod, children[0]), ids);
+    const dendron::NodeView lhs_node = unwrap_group(mod, dendron::NodeView(&mod, children[0]), ids);
+    if (!lhs_node.valid() || lhs_node.op() != ids.gq_col) {
+        throw std::invalid_argument(
+            "DML WHERE predicate LHS must be a direct column reference (functions are not supported)");
+    }
+    const std::string_view col_name = get_str_attr(lhs_node, "name");
     if (col_name.empty()) {
         throw std::invalid_argument("DML WHERE predicate LHS must reference a column");
     }
@@ -1860,13 +2062,9 @@ CompiledQuery DendronQueryCompiler::compile_select(
             // PropertyIndex completely satisfies all Metadata predicates and Metadata is not
             // projected/sorted/grouped -> elide HAS_METADATA hop and satisfied WHERE nodes!
             elided_where_nodes = std::move(sat_set);
-        } else if (avu_cand.is_numeric_range) {
-            // Keep HAS_METADATA hop & Metadata.a == attr, but elide lexicographic string range
-            // checks on Metadata.v because PropertyIndex already ran exact IEEE-754 numeric range.
-            for (const dendron::NodeId nid : avu_cand.numeric_val_nodes) {
-                elided_where_nodes.insert(nid);
-            }
         }
+        // Note: When HAS_METADATA is retained, NEVER drop AVU value predicates; RowPredicateLowerer
+        // evaluates numeric comparisons per-AVU row against the `Metadata.vn` numeric mirror.
     }
 
     // Priority 4: Recursive subtree recognition (`ils -r` fast path)
@@ -1889,9 +2087,13 @@ CompiledQuery DendronQueryCompiler::compile_select(
             if (from_allows("Collection")) {
                 seed.kind = SeedPlan::Kind::SubtreePrefix;
                 seed.target_entity = "Collection";
-                seed.kv_prefix = make_dir_prefix("idx:Collection:path:", sm.normalized_path);
                 if (sm.has_exact_root) {
-                    seed.exact_root_key = index_key_coll_path(sm.normalized_path);
+                    // Single prefix without trailing '/' scans both the exact root collection and
+                    // all descendants in one RPC; the un-elided predicate filters out siblings.
+                    seed.kv_prefix = index_key_coll_path(sm.normalized_path);
+                    seed.exact_root_key = seed.kv_prefix;
+                } else {
+                    seed.kv_prefix = make_dir_prefix("idx:Collection:path:", sm.normalized_path);
                 }
                 seed_chosen = true;
                 break;
@@ -1908,8 +2110,12 @@ CompiledQuery DendronQueryCompiler::compile_select(
                 return false;
             }
             if (const EqTerm* eq = find_eq(col)) {
+                auto key = key_fn(eq->value);
+                if (!key.has_value()) {
+                    return false;
+                }
                 seed.kind = SeedPlan::Kind::ExactKey;
-                seed.raw_key = key_fn(eq->value);
+                seed.raw_key = std::move(*key);
                 seed.target_entity = std::string(entity);
                 seed_chosen = true;
                 return true;
@@ -1918,12 +2124,16 @@ CompiledQuery DendronQueryCompiler::compile_select(
         };
 
         auto id_key = [](EntityType et) {
-            return [et](const std::string& v) {
-                return "idx:" + std::string(entity_type_name(et)) + ":id:" + v;
+            return [et](const std::string& v) -> std::optional<std::string> {
+                const auto id = try_parse_u64(v);
+                if (!id.has_value()) {
+                    return std::nullopt;
+                }
+                return index_key_id(et, *id);
             };
         };
         auto name_key = [](EntityType et) {
-            return [et](const std::string& v) {
+            return [et](const std::string& v) -> std::optional<std::string> {
                 return index_key_name(et, v);
             };
         };
@@ -1934,7 +2144,9 @@ CompiledQuery DendronQueryCompiler::compile_select(
             !try_exact("DELAY_RULE_ID", "Rule", id_key(EntityType::Rule)) &&
             !try_exact("TICKET_ID", "Ticket", id_key(EntityType::Ticket)) &&
             !try_exact("TICKET_STRING", "Ticket",
-                       [](const std::string& v) { return index_key_ticket_str(v); })) {
+                       [](const std::string& v) -> std::optional<std::string> {
+                           return index_key_ticket_str(v);
+                       })) {
             // COLL_NAME exact: for DataObject root, scan `idx:DataObject:pn:<P>/`;
             // for Collection root, single exact key `idx:Collection:path:<P>`.
             if (const EqTerm* eq_coll = find_eq("COLL_NAME")) {
@@ -2014,8 +2226,24 @@ CompiledQuery DendronQueryCompiler::compile_select(
         int best_prio = -1;
         for (const std::string& et : analysis.ordered_entities) {
             std::string anchor = et;
-            if (anchor == "CollAccess" || anchor == "CollUser") anchor = "Collection";
-            else if (anchor == "Access" || anchor == "Replica") anchor = "DataObject";
+            if (anchor == "CollAccess" || anchor == "CollUser") {
+                anchor = "Collection";
+            } else if (anchor == "Replica") {
+                anchor = "DataObject";
+            } else if (anchor == "Access") {
+                if (!analysis.access_owner_entity.empty()) {
+                    anchor = analysis.access_owner_entity;
+                } else if (analysis.entity_set.count("Resource") != 0) {
+                    anchor = "Resource";
+                } else if (analysis.entity_set.count("MSRVC") != 0) {
+                    anchor = "MSRVC";
+                } else if (analysis.entity_set.count("Collection") != 0 &&
+                           analysis.entity_set.count("DataObject") == 0) {
+                    anchor = "Collection";
+                } else {
+                    anchor = "DataObject";
+                }
+            }
             const int prio = entity_anchor_priority(anchor);
             if (prio > best_prio) {
                 best_prio = prio;
@@ -2067,8 +2295,10 @@ CompiledQuery DendronQueryCompiler::compile_select(
                 current_src = step_target;
                 continue;
             }
-            if (compiled.steps.size() >= kMaxTraversalSteps) {
-                throw std::invalid_argument("Query exceeds maximum graph traversal step limit (16)");
+            if (compiled.steps.size() >= kMaxTraversalSteps ||
+                visited_aliases.size() >= kMaxInlineAliases) {
+                throw std::invalid_argument(
+                    "Query exceeds maximum graph traversal alias/step limit (16)");
             }
             compiled.steps.push_back(TraversalStepSpec{
                 step.dir,
@@ -2230,16 +2460,17 @@ CompiledQuery DendronQueryCompiler::compile_select(
         const dendron::NodeView rg(&mod, slots[4]);
         const std::string_view lim_sv = get_str_attr(rg, "limit");
         const std::string_view ofs_sv = get_str_attr(rg, "offset");
+        constexpr size_t kMaxI64AsSize = static_cast<size_t>(std::numeric_limits<int64_t>::max());
         if (!lim_sv.empty()) {
             auto lim = try_parse_size(lim_sv);
-            if (!lim.has_value()) {
+            if (!lim.has_value() || *lim > kMaxI64AsSize) {
                 throw std::invalid_argument("Invalid LIMIT value: " + std::string(lim_sv));
             }
             compiled.limit = *lim;
         }
         if (!ofs_sv.empty()) {
             auto ofs = try_parse_size(ofs_sv);
-            if (!ofs.has_value()) {
+            if (!ofs.has_value() || *ofs > kMaxI64AsSize) {
                 throw std::invalid_argument("Invalid OFFSET value: " + std::string(ofs_sv));
             }
             compiled.offset = *ofs;

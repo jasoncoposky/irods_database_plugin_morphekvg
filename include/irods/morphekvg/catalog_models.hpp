@@ -4,6 +4,8 @@
 
 #include <morphe/morphe.hpp>
 
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -450,6 +452,31 @@ struct ResultSet {
     return r;
 }
 
+/// Strict, locale-independent decimal double parser for catalog values & literals.
+/// Rejects empty strings, leading/trailing whitespace, leading '+', C99 hex floats
+/// (`0x`/`0X`), non-finite values (`NaN`/`Inf`), and out-of-range values.
+[[nodiscard]] inline std::optional<double> try_parse_strict_double(std::string_view sv) noexcept {
+    if (sv.empty()) {
+        return std::nullopt;
+    }
+    const char first = sv.front();
+    if (first == '+' || first == ' ' || first == '\t' || first == '\n' ||
+        first == '\r' || first == '\f' || first == '\v') {
+        return std::nullopt;
+    }
+    const std::string_view body = (first == '-') ? sv.substr(1) : sv;
+    if (body.size() >= 2 && body[0] == '0' && (body[1] == 'x' || body[1] == 'X')) {
+        return std::nullopt;
+    }
+    double val = 0.0;
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), sv.data() + sv.size(), val, std::chars_format::general);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size() || !std::isfinite(val)) {
+        return std::nullopt;
+    }
+    return val;
+}
+
 [[nodiscard]] inline morphe::Buffer serialize_avu(const avu& m) {
     using namespace morphe::literals;
     morphe::Buffer buf;
@@ -457,6 +484,9 @@ struct ResultSet {
     buf.set_i64(0, "id"_hk, static_cast<int64_t>(m.id));
     buf.set_str(0, "a"_hk, m.attribute);
     buf.set_str(0, "v"_hk, m.value);
+    if (const auto num = try_parse_strict_double(m.value)) {
+        buf.set_f64(0, "vn"_hk, *num);
+    }
     buf.set_str(0, "u"_hk, m.units);
     buf.set_str(0, "ct"_hk, m.create_ts);
     buf.set_str(0, "mt"_hk, m.modify_ts);

@@ -554,6 +554,13 @@ const std::unordered_map<std::string_view, GraphMap>& column_name_map() noexcept
         {"META_USER_ATTACHED_CREATE_TIME", {"Metadata", "ct", false}},
         {"META_USER_ATTACHED_MODIFY_TIME", {"Metadata", "mt", false}},
 
+        {"META_ZONE_ATTR_NAME",            {"Metadata", "a",  false}},
+        {"META_ZONE_ATTR_VALUE",           {"Metadata", "v",  false}},
+        {"META_ZONE_ATTR_UNITS",           {"Metadata", "u",  false}},
+        {"META_ZONE_ATTR_ID",              {"Metadata", "id", true}},
+        {"META_ZONE_CREATE_TIME",          {"Metadata", "ct", false}},
+        {"META_ZONE_MODIFY_TIME",          {"Metadata", "mt", false}},
+
         // Access Control
         {"DATA_ACCESS_NAME",         {"Access",     "l",       false}},
         {"DATA_ACCESS_TYPE",         {"Access",     "l",       false}},
@@ -644,7 +651,7 @@ const std::unordered_map<std::string_view, GraphMap>& column_name_map() noexcept
         {"MSRVC_VER_CREATE_TIME",    {"MSRVC",  "vct",  false}},
         {"MSRVC_VER_MODIFY_TIME",    {"MSRVC",  "vmt",  false}},
         {"MSRVC_ACCESS_TYPE",        {"Access", "l",    false}},
-        {"MSRVC_ACCESS_NAME",        {"User",   "n",    false}},
+        {"MSRVC_ACCESS_NAME",        {"Access", "l",    false}},
         {"MSRVC_TOKEN_NAMESPACE",    {"Access", "t",    false}},
 
         // Audit
@@ -925,26 +932,18 @@ const std::unordered_map<std::string_view, std::string_view>& dml_entity_map() n
 }
 
 const GraphMap* resolve_column(std::string_view col_name) noexcept {
-    if (col_name.empty()) {
+    if (col_name.empty() || col_name.size() > 128) {
         return nullptr;
     }
     const auto& map = column_name_map();
     if (auto it = map.find(col_name); it != map.end()) {
         return &it->second;
     }
-    // Stack buffer fast path to avoid heap allocation for typical identifiers.
-    if (col_name.size() <= 128) {
-        std::array<char, 128> buf{};
-        for (size_t i = 0; i < col_name.size(); ++i) {
-            buf[i] = ascii_upper_char(col_name[i]);
-        }
-        const std::string_view upper(buf.data(), col_name.size());
-        if (auto it = map.find(upper); it != map.end()) {
-            return &it->second;
-        }
-        return nullptr;
+    std::array<char, 128> buf{};
+    for (size_t i = 0; i < col_name.size(); ++i) {
+        buf[i] = ascii_upper_char(col_name[i]);
     }
-    const std::string upper = ascii_to_upper(col_name);
+    const std::string_view upper(buf.data(), col_name.size());
     if (auto it = map.find(upper); it != map.end()) {
         return &it->second;
     }
@@ -960,25 +959,18 @@ const GraphMap* resolve_column_id(int col_id) noexcept {
 }
 
 std::string_view resolve_dml_entity(std::string_view raw_entity) noexcept {
-    if (raw_entity.empty()) {
+    if (raw_entity.empty() || raw_entity.size() > 128) {
         return {};
     }
     const auto& map = dml_entity_map();
     if (auto it = map.find(raw_entity); it != map.end()) {
         return it->second;
     }
-    if (raw_entity.size() <= 128) {
-        std::array<char, 128> buf{};
-        for (size_t i = 0; i < raw_entity.size(); ++i) {
-            buf[i] = ascii_upper_char(raw_entity[i]);
-        }
-        const std::string_view upper(buf.data(), raw_entity.size());
-        if (auto it = map.find(upper); it != map.end()) {
-            return it->second;
-        }
-        return {};
+    std::array<char, 128> buf{};
+    for (size_t i = 0; i < raw_entity.size(); ++i) {
+        buf[i] = ascii_upper_char(raw_entity[i]);
     }
-    const std::string upper = ascii_to_upper(raw_entity);
+    const std::string_view upper(buf.data(), raw_entity.size());
     if (auto it = map.find(upper); it != map.end()) {
         return it->second;
     }

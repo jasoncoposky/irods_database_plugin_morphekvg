@@ -339,7 +339,7 @@ TEST(DendronQueryCompiler, RecursiveSubtreeSeedingIlsR) {
         const CompiledQuery cq = compiler.compile_select(ast);
         EXPECT_EQ(cq.root_entity, "Collection");
         EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::SubtreePrefix);
-        EXPECT_EQ(cq.seed.kv_prefix, "idx:Collection:path:/z/home/");
+        EXPECT_EQ(cq.seed.kv_prefix, "idx:Collection:path:/z/home");
         EXPECT_EQ(cq.seed.exact_root_key, "idx:Collection:path:/z/home");
         verify_predicate_and_lens_decode(cq);
     }
@@ -807,6 +807,415 @@ TEST(DendronQueryCompiler, FailClosedOnMalformedAndInvalidInputs) {
                                 .where(b::col("DATA_ID") == "1" || b::col("DATA_ID") == "2")
                                 .build_dendron();
     EXPECT_THROW((void)compiler.compile_dml(or_dml_ast), std::invalid_argument);
+}
+
+TEST(DendronQueryCompiler, EndToEndCollectionSubtreePrefixExactRootAndExclusion) {
+    TempEngineDir dir("e2e_coll_subtree");
+    morphekvg::Engine eng(dir.path, 1);
+    morphekvg::DendronQueryExecutor exec;
+    DendronQueryCompiler compiler;
+
+    auto buf_to_str = [](const morphe::Buffer& buf) {
+        return std::string(reinterpret_cast<const char*>(buf.data()), buf.size());
+    };
+
+    auto put_coll = [&](uint64_t cid, const char* name, const char* parent) {
+        collection c{};
+        c.id = cid;
+        c.name = name;
+        c.parent_name = parent;
+        c.owner_name = "rods";
+        const auto cbuf = serialize_collection(c);
+        eng.put_node(cid, buf_to_str(cbuf));
+        eng.get_store()->put(index_key_coll_path(name), std::to_string(cid),
+                             morphekvg::INTERNAL_UID);
+    };
+
+    put_coll(501, "/z/home", "/z");
+    put_coll(502, "/z/home/sub", "/z/home");
+    put_coll(503, "/z/home2", "/z");
+    put_coll(504, "/z/home2/nested", "/z/home2");
+
+    const auto ast = b::select({"COLL_NAME"})
+                         .where(b::col("COLL_NAME") == "/z/home" ||
+                                b::col("COLL_NAME").like("/z/home/%"))
+                         .order_by("COLL_NAME", true)
+                         .build_dendron();
+    const CompiledQuery cq = compiler.compile_select(ast);
+    EXPECT_EQ(cq.root_entity, "Collection");
+    EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::SubtreePrefix);
+    EXPECT_EQ(cq.seed.kv_prefix, "idx:Collection:path:/z/home");
+    verify_predicate_and_lens_decode(cq);
+
+    morphe::Buffer out;
+    std::string err;
+    ASSERT_EQ(exec.execute(eng, cq.envelope.view(), out, morphekvg::INTERNAL_UID, &err),
+              morphekvg::RpcStatus::Ok)
+        << err;
+    const auto rows = read_flat_rows(out.view());
+    const std::vector<std::vector<std::string>> expected = {
+        {"/z/home"},
+        {"/z/home/sub"},
+    };
+    EXPECT_EQ(rows, expected);
+}
+
+TEST(DendronQueryCompiler, EndToEndMultiAvuNumericMirrorAndColonLikeFallback) {
+    TempEngineDir dir("e2e_multi_avu");
+    morphekvg::Engine eng(dir.path, 1);
+    morphekvg::DendronQueryExecutor exec;
+    DendronQueryCompiler compiler;
+
+    auto buf_to_str = [](const morphe::Buffer& buf) {
+        return std::string(reinterpret_cast<const char*>(buf.data()), buf.size());
+    };
+
+    auto put_data = [&](uint64_t did, const char* coll, const char* name) {
+        data_object obj{};
+        obj.id = did;
+        obj.coll_id = 10;
+        obj.name = name;
+        obj.coll_name = coll;
+        obj.full_path = std::string(coll) + "/" + name;
+        obj.owner_name = "rods";
+        const auto dbuf = serialize_data_object(obj);
+        eng.put_node(did, buf_to_str(dbuf));
+        eng.get_store()->put(index_key_type_entry(EntityType::DataObject, did),
+                             std::to_string(did), morphekvg::INTERNAL_UID);
+        eng.get_store()->put(index_key_data_path(coll, name),
+                             std::to_string(did), morphekvg::INTERNAL_UID);
+    };
+
+    auto attach_avu = [&](uint64_t did, uint64_t mid, const char* attr, const char* val,
+                          const char* units) {
+        avu m{};
+        m.id = mid;
+        m.attribute = attr;
+        m.value = val;
+        m.units = units;
+        const auto mbuf = serialize_avu(m);
+        eng.put_node(mid, buf_to_str(mbuf));
+        eng.add_edge(did, "HAS_METADATA", 1.0, mid);
+        eng.property_index().put(avu_property_scope(EntityType::DataObject), attr, val,
+                                 std::to_string(did), units);
+    };
+
+    // Object 1001: multi-AVU temp: 50, 5, 'not_a_num'
+    put_data(1001, "/z/home", "sensor.dat");
+    attach_avu(1001, 2001, "temp", "50", "");
+    attach_avu(1001, 2002, "temp", "5", "");
+    attach_avu(1001, 2003, "temp", "not_a_num", "");
+
+    // Object 1002: multi-AVU with mismatched units: (temp, 50, F) and (temp, 5, C)
+    put_data(1002, "/z/home", "mismatch.dat");
+    attach_avu(1002, 2004, "temp", "50", "F");
+    attach_avu(1002, 2005, "temp", "5", "C");
+
+    // Object 1003: ExactComposite + numeric AVU (score, 35)
+    put_data(1003, "/z/home", "scored.dat");
+    attach_avu(1003, 2006, "score", "35", "");
+
+    // Object 1004: AVU value containing ':' for LIKE 'http:%'
+    put_data(1004, "/z/home", "link.dat");
+    attach_avu(1004, 2007, "url", "http://example.com", "");
+    attach_avu(1004, 2008, "url", "ftp://example.org", "");
+
+    // 1. Multi-AVU `> 10` returns ONLY 50 (not 5, not 'not_a_num')
+    {
+        const auto ast = b::select({"DATA_NAME", "META_DATA_ATTR_VALUE"})
+                             .where(b::col("DATA_NAME") == "sensor.dat" &&
+                                    b::col("META_DATA_ATTR_NAME") == "temp" &&
+                                    b::col("META_DATA_ATTR_VALUE") > "10")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::PropertyIndexScan);
+        verify_predicate_and_lens_decode(cq);
+
+        morphe::Buffer out;
+        std::string err;
+        ASSERT_EQ(exec.execute(eng, cq.envelope.view(), out, morphekvg::INTERNAL_UID, &err),
+                  morphekvg::RpcStatus::Ok)
+            << err;
+        const auto rows = read_flat_rows(out.view());
+        const std::vector<std::vector<std::string>> expected = {
+            {"sensor.dat", "50"},
+        };
+        EXPECT_EQ(rows, expected);
+    }
+
+    // 2. Multi-AVU `< 10` returns ONLY 5 (proving 'not_a_num' with missing `vn` never matches Null < 10)
+    {
+        const auto ast = b::select({"DATA_NAME", "META_DATA_ATTR_VALUE"})
+                             .where(b::col("DATA_NAME") == "sensor.dat" &&
+                                    b::col("META_DATA_ATTR_NAME") == "temp" &&
+                                    b::col("META_DATA_ATTR_VALUE") < "10")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        verify_predicate_and_lens_decode(cq);
+
+        morphe::Buffer out;
+        std::string err;
+        ASSERT_EQ(exec.execute(eng, cq.envelope.view(), out, morphekvg::INTERNAL_UID, &err),
+                  morphekvg::RpcStatus::Ok)
+            << err;
+        const auto rows = read_flat_rows(out.view());
+        const std::vector<std::vector<std::string>> expected = {
+            {"sensor.dat", "5"},
+        };
+        EXPECT_EQ(rows, expected);
+    }
+
+    // 3. Multi-AVU cross-attribute/unit rejection: (temp, 50, F) + (temp, 5, C) -> 0 rows
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("META_DATA_ATTR_NAME") == "temp" &&
+                                    b::col("META_DATA_ATTR_VALUE") > "10" &&
+                                    b::col("META_DATA_ATTR_UNITS") == "C")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::PropertyIndexScan);
+        ASSERT_EQ(cq.steps.size(), 1u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_METADATA");
+        verify_predicate_and_lens_decode(cq);
+
+        morphe::Buffer out;
+        std::string err;
+        ASSERT_EQ(exec.execute(eng, cq.envelope.view(), out, morphekvg::INTERNAL_UID, &err),
+                  morphekvg::RpcStatus::Ok)
+            << err;
+        const auto rows = read_flat_rows(out.view());
+        EXPECT_TRUE(rows.empty());
+    }
+
+    // 4. ExactComposite + numeric AVU comparison (`> 20 AND < 100` on `35`) -> matches consistently
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("COLL_NAME") == "/z/home" &&
+                                    b::col("DATA_NAME") == "scored.dat" &&
+                                    b::col("META_DATA_ATTR_NAME") == "score" &&
+                                    b::col("META_DATA_ATTR_VALUE") > "20" &&
+                                    b::col("META_DATA_ATTR_VALUE") < "100")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+        EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::ExactComposite);
+        verify_predicate_and_lens_decode(cq);
+
+        morphe::Buffer resolved_env;
+        cq.build_envelope_for_resolved_nodes({1003ULL}, resolved_env);
+
+        morphe::Buffer out;
+        std::string err;
+        ASSERT_EQ(exec.execute(eng, resolved_env.view(), out, morphekvg::INTERNAL_UID, &err),
+                  morphekvg::RpcStatus::Ok)
+            << err;
+        const auto rows = read_flat_rows(out.view());
+        const std::vector<std::vector<std::string>> expected = {
+            {"scored.dat"},
+        };
+        EXPECT_EQ(rows, expected);
+    }
+
+    // 5. Colon in LIKE prefix (`META_DATA_ATTR_VALUE LIKE 'http:%'`) falls back cleanly
+    //    (does NOT use PropertyIndexScan) and returns 'http://example.com' end-to-end.
+    {
+        const auto ast = b::select({"DATA_NAME", "META_DATA_ATTR_VALUE"})
+                             .where(b::col("META_DATA_ATTR_NAME") == "url" &&
+                                    b::col("META_DATA_ATTR_VALUE").like("http:%"))
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_NE(cq.seed.kind, SeedPlan::Kind::PropertyIndexScan);
+        EXPECT_EQ(cq.root_entity, "DataObject");
+        ASSERT_EQ(cq.steps.size(), 1u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_METADATA");
+        verify_predicate_and_lens_decode(cq);
+
+        morphe::Buffer out;
+        std::string err;
+        ASSERT_EQ(exec.execute(eng, cq.envelope.view(), out, morphekvg::INTERNAL_UID, &err),
+                  morphekvg::RpcStatus::Ok)
+            << err;
+        const auto rows = read_flat_rows(out.view());
+        const std::vector<std::vector<std::string>> expected = {
+            {"link.dat", "http://example.com"},
+        };
+        EXPECT_EQ(rows, expected);
+    }
+}
+
+TEST(DendronQueryCompiler, CodeReviewHardeningEdgeCases) {
+    DendronQueryCompiler compiler;
+
+    // 1. Strict double parser & serialize_avu `vn` numeric mirror
+    {
+        EXPECT_TRUE(try_parse_strict_double("42").has_value());
+        EXPECT_DOUBLE_EQ(*try_parse_strict_double("-3.5e2"), -350.0);
+        EXPECT_FALSE(try_parse_strict_double("").has_value());
+        EXPECT_FALSE(try_parse_strict_double("+5.0").has_value());
+        EXPECT_FALSE(try_parse_strict_double(" 5.0").has_value());
+        EXPECT_FALSE(try_parse_strict_double("5.0 ").has_value());
+        EXPECT_FALSE(try_parse_strict_double("0x1.0p0").has_value());
+        EXPECT_FALSE(try_parse_strict_double("-0X1p0").has_value());
+        EXPECT_FALSE(try_parse_strict_double("NaN").has_value());
+        EXPECT_FALSE(try_parse_strict_double("Inf").has_value());
+        EXPECT_FALSE(try_parse_strict_double("1e999").has_value());
+
+        avu num_avu{1, "score", "35.5", "pts", "", ""};
+        const auto num_buf = serialize_avu(num_avu);
+        EXPECT_EQ(num_buf.view().try_get_str(0, "v"_hk), "35.5");
+        ASSERT_TRUE(num_buf.view().try_get_f64(0, "vn"_hk).has_value());
+        EXPECT_DOUBLE_EQ(*num_buf.view().try_get_f64(0, "vn"_hk), 35.5);
+
+        avu str_avu{2, "score", "0x1p0", "", "", ""};
+        const auto str_buf = serialize_avu(str_avu);
+        EXPECT_EQ(str_buf.view().try_get_str(0, "v"_hk), "0x1p0");
+        EXPECT_FALSE(str_buf.view().try_get_f64(0, "vn"_hk).has_value());
+    }
+
+    // 2. LIMIT / OFFSET > INT64_MAX throws std::invalid_argument
+    {
+        gq2::select sel;
+        sel.projections.push_back(gq2::column{"DATA_NAME"});
+        sel.range.number_of_rows = "9223372036854775808"; // INT64_MAX + 1
+        auto ast_res = gq2::to_dendron_ast(sel);
+        ASSERT_TRUE(ast_res.ok());
+        EXPECT_THROW((void)compiler.compile_select(ast_res.value()), std::invalid_argument);
+    }
+    {
+        gq2::select sel;
+        sel.projections.push_back(gq2::column{"DATA_NAME"});
+        sel.range.offset = "18446744073709551615"; // UINT64_MAX
+        auto ast_res = gq2::to_dendron_ast(sel);
+        ASSERT_TRUE(ast_res.ok());
+        EXPECT_THROW((void)compiler.compile_select(ast_res.value()), std::invalid_argument);
+    }
+
+    // 3. DATA_ID = '00042' canonicalizes to "idx:DataObject:id:42"; non-integer falls through
+    {
+        const auto ast = b::select({"DATA_NAME"}).where(b::col("DATA_ID") == "00042").build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::ExactKey);
+        EXPECT_EQ(cq.seed.raw_key, "idx:DataObject:id:42");
+    }
+    {
+        const auto ast = b::select({"DATA_NAME"}).where(b::col("DATA_ID") == "abc").build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.seed.kind, SeedPlan::Kind::KvPrefix);
+        EXPECT_EQ(cq.seed.kv_prefix, "idx:type:DataObject:");
+    }
+
+    // 4. Root anchor heuristic for Access-owning entities (Resource & MSRVC)
+    {
+        const auto ast = b::select({"RESC_NAME", "RESC_ACCESS_NAME"}).build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.root_entity, "Resource");
+        ASSERT_EQ(cq.steps.size(), 1u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_ACCESS");
+        EXPECT_EQ(cq.steps[0].as_alias, "Access");
+    }
+    {
+        const auto ast = b::select({"MSRVC_NAME", "MSRVC_ACCESS_TYPE"}).build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.root_entity, "MSRVC");
+        ASSERT_EQ(cq.steps.size(), 1u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_ACCESS");
+        EXPECT_EQ(cq.steps[0].as_alias, "Access");
+    }
+    {
+        const GraphMap* gm = resolve_column("MSRVC_ACCESS_NAME");
+        ASSERT_NE(gm, nullptr);
+        EXPECT_EQ(gm->entity_type, "Access");
+        EXPECT_EQ(gm->field_key, "l");
+    }
+
+    // 5. AVU target entity inclusion in ordered_entities & multi-target AVU guard
+    {
+        const auto ast = b::select({"META_DATA_ATTR_NAME", "META_DATA_ATTR_VALUE"})
+                             .where(b::col("META_DATA_ATTR_NAME") == "foo")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.root_entity, "DataObject");
+        ASSERT_EQ(cq.steps.size(), 1u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_METADATA");
+    }
+    {
+        const auto ast = b::select({"META_DATA_ATTR_NAME", "COLL_OWNER_NAME"}).build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.root_entity, "DataObject");
+        ASSERT_EQ(cq.steps.size(), 2u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_METADATA");
+        EXPECT_EQ(cq.steps[0].from_alias, "DataObject");
+        EXPECT_EQ(cq.steps[0].as_alias, "Metadata");
+        EXPECT_EQ(cq.steps[1].label, "IN_COLLECTION");
+        EXPECT_EQ(cq.steps[1].from_alias, "DataObject");
+        EXPECT_EQ(cq.steps[1].as_alias, "Collection");
+    }
+    {
+        const auto ast = b::select({"META_ZONE_ATTR_NAME", "META_ZONE_ATTR_VALUE"}).build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_EQ(cq.root_entity, "Zone");
+        ASSERT_EQ(cq.steps.size(), 1u);
+        EXPECT_EQ(cq.steps[0].label, "HAS_METADATA");
+    }
+    {
+        const auto ast =
+            b::select({"META_DATA_ATTR_NAME", "META_COLL_ATTR_NAME"}).build_dendron();
+        EXPECT_THROW((void)compiler.compile_select(ast), std::invalid_argument);
+    }
+
+    // 6. Reject unsupported functions on WHERE predicate LHS (`WHERE LOWER(DATA_NAME) = 'a'`)
+    {
+        const auto schema = gq2::dendron_schema();
+        dendron::AstBuilder ab;
+        ab.set_schema_fingerprint(schema->fingerprint());
+        const auto op_select = *schema->find_op("irods.genquery.select");
+        const auto op_list = *schema->find_op("irods.genquery.list");
+        const auto op_col = *schema->find_op("irods.genquery.col");
+        const auto op_fn = *schema->find_op("irods.genquery.fn");
+        const auto op_eq = *schema->find_op("core.cmp.eq");
+        const auto op_str = *schema->find_op("core.literal.str");
+        const auto op_null = *schema->find_op("core.literal.null");
+
+        const auto proj_col = ab.node(op_col, dendron::NodeCategory::Expr)
+                                  .attr("name", dendron::Value::from_string_view("DATA_NAME"))
+                                  .build();
+        const auto projs = ab.node(op_list, dendron::NodeCategory::Expr).child(proj_col).build();
+
+        const auto fn_arg = ab.node(op_col, dendron::NodeCategory::Expr)
+                                .attr("name", dendron::Value::from_string_view("DATA_NAME"))
+                                .build();
+        const auto fn_lhs = ab.node(op_fn, dendron::NodeCategory::Expr)
+                                .attr("name", dendron::Value::from_string_view("LOWER"))
+                                .child(fn_arg)
+                                .build();
+        const auto rhs_lit = ab.node(op_str, dendron::NodeCategory::Expr)
+                                 .attr("value", dendron::Value::from_string_view("a"))
+                                 .build();
+        const auto where_eq =
+            ab.node(op_eq, dendron::NodeCategory::Expr).child(fn_lhs).child(rhs_lit).build();
+
+        const auto n_gb = ab.node(op_null, dendron::NodeCategory::Expr).build();
+        const auto n_ob = ab.node(op_null, dendron::NodeCategory::Expr).build();
+        const auto n_rg = ab.node(op_null, dendron::NodeCategory::Expr).build();
+        const auto root = ab.node(op_select, dendron::NodeCategory::Stmt)
+                              .attr("distinct", dendron::Value::from_bool(false))
+                              .child(projs)
+                              .child(where_eq)
+                              .child(n_gb)
+                              .child(n_ob)
+                              .child(n_rg)
+                              .build();
+        ab.add_root(root);
+        const dendron::AstModule fn_where_mod = ab.build_mutable();
+        EXPECT_THROW((void)compiler.compile_select(fn_where_mod), std::invalid_argument);
+    }
+
+    // 7. Oversized (> 128 bytes) column/entity names return nullptr/{} without allocating
+    {
+        const std::string huge(200, 'A');
+        EXPECT_EQ(resolve_column(huge), nullptr);
+        EXPECT_TRUE(resolve_dml_entity(huge).empty());
+    }
 }
 
 } // namespace

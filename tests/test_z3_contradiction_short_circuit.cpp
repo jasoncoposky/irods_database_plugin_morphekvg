@@ -75,6 +75,15 @@ TEST(Z3ContradictionShortCircuit, StringAndDisjunctiveContradictionsAreUnsat) {
         EXPECT_TRUE(cq.is_unsat);
     }
 
+    // 1b. DATA_NAME = 'a' AND DATA_NAME != 'a' -> UNSAT
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("DATA_NAME") == "a" && b::col("DATA_NAME") != "a")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_TRUE(cq.is_unsat);
+    }
+
     // 2. Contradictory OR where BOTH branches are UNSAT -> UNSAT
     {
         const auto ast = b::select({"DATA_NAME"})
@@ -172,6 +181,43 @@ TEST(Z3ContradictionShortCircuit, SatisfiableAndLikeQueriesAreNotUnsat) {
                              .where(b::col("META_DATA_ATTR_NAME") == "score" &&
                                     b::col("META_DATA_ATTR_VALUE") == "100" &&
                                     b::col("META_DATA_ATTR_VALUE") > "20")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+    }
+
+    // 7. Z3 soundness: float-capable numeric fields use Real sort, never Int
+    {
+        const auto ast = b::select({"SLD_RESC_NAME"})
+                             .where(b::col("SLD_LOAD_FACTOR") > "1" &&
+                                    b::col("SLD_LOAD_FACTOR") < "2")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+    }
+
+    // 8. Z3 soundness: ordered string comparisons respect BytecodeVM `Null < ""` semantics
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("DATA_COMMENTS") < "")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+    }
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("DATA_COMMENTS") <= "" &&
+                                    b::col("DATA_COMMENTS") != "")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+    }
+
+    // 9. Z3 soundness: large i64 (> 2^53) mixed with f64 fails open due to IEEE-754 double rounding
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("DATA_ID") == "9007199254740993" &&
+                                    b::col("DATA_ID") == "9007199254740992.0")
                              .build_dendron();
         const CompiledQuery cq = compiler.compile_select(ast);
         EXPECT_FALSE(cq.is_unsat);

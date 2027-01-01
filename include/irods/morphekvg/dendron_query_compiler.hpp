@@ -124,10 +124,10 @@ enum class DmlAction : uint8_t {
 
 struct DmlCondition {
     std::string property;
-    std::string op;                  // "=", "!=", "<", "<=", ">", ">=", "in", "like", "not like", "is_null", "is_not_null", "between"
-    std::string value;               // primary value (or `low` for "between")
-    std::string high_value;          // `high` for "between"
-    std::vector<std::string> values; // populated for "in"
+    std::string op;                  // "=", "!=", "<", "<=", ">", ">=", "in", "not in", "like", "not like", "is_null", "is_not_null", "between", "not between"
+    std::string value;               // primary value (or `low` for "between" / "not between")
+    std::string high_value;          // `high` for "between" / "not between"
+    std::vector<std::string> values; // populated for "in" / "not in"
     bool is_null = false;
     bool negated = false;
 };
