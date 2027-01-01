@@ -88,22 +88,24 @@ using ticket_id_t = uint64_t;
 }
 
 /// Deterministically construct a 64-bit Federated Snowflake ID from (cluster_id, EntityType, irods_id).
-/// Hashes a fixed 9-byte little-endian buffer [u8 entity_type | u64_le irods_id] via XXH3_64bits,
-/// guaranteeing endianness independence and distinct IDs across EntityTypes even for equal numeric IDs.
+/// Hashes a fixed 10-byte buffer [0x00 domain_tag | u8 entity_type | u64_le irods_id] via XXH3_64bits,
+/// guaranteeing endianness independence, domain separation from string-keyed IDs, and distinct IDs
+/// across EntityTypes even for equal numeric IDs.
 [[nodiscard]] inline snowflake_id_t make_snowflake_id(
     uint16_t cluster_id,
     EntityType type,
     uint64_t irods_id) noexcept {
-    std::array<uint8_t, 9> buf{};
-    buf[0] = static_cast<uint8_t>(type);
-    buf[1] = static_cast<uint8_t>(irods_id & 0xFFu);
-    buf[2] = static_cast<uint8_t>((irods_id >> 8) & 0xFFu);
-    buf[3] = static_cast<uint8_t>((irods_id >> 16) & 0xFFu);
-    buf[4] = static_cast<uint8_t>((irods_id >> 24) & 0xFFu);
-    buf[5] = static_cast<uint8_t>((irods_id >> 32) & 0xFFu);
-    buf[6] = static_cast<uint8_t>((irods_id >> 40) & 0xFFu);
-    buf[7] = static_cast<uint8_t>((irods_id >> 48) & 0xFFu);
-    buf[8] = static_cast<uint8_t>((irods_id >> 56) & 0xFFu);
+    std::array<uint8_t, 10> buf{};
+    buf[0] = 0x00u;
+    buf[1] = static_cast<uint8_t>(type);
+    buf[2] = static_cast<uint8_t>(irods_id & 0xFFu);
+    buf[3] = static_cast<uint8_t>((irods_id >> 8) & 0xFFu);
+    buf[4] = static_cast<uint8_t>((irods_id >> 16) & 0xFFu);
+    buf[5] = static_cast<uint8_t>((irods_id >> 24) & 0xFFu);
+    buf[6] = static_cast<uint8_t>((irods_id >> 32) & 0xFFu);
+    buf[7] = static_cast<uint8_t>((irods_id >> 40) & 0xFFu);
+    buf[8] = static_cast<uint8_t>((irods_id >> 48) & 0xFFu);
+    buf[9] = static_cast<uint8_t>((irods_id >> 56) & 0xFFu);
     const uint64_t hash = XXH3_64bits(buf.data(), buf.size());
     return morphekvg::FederationID::pack(cluster_id, hash);
 }
@@ -254,12 +256,30 @@ namespace detail {
     return out;
 }
 
-/// AVU attribute+value secondary index key: "idx:Metadata:av:<attr>\x1f<value>"
+/// AVU attribute scan prefix (length-prefixed to prevent separator injection):
+/// "idx:Metadata:av:<attr.size()>:<attr>\x1f"
+[[nodiscard]] inline std::string index_key_avu_attr_prefix(std::string_view attr) {
+    const std::string len_str = std::to_string(attr.size());
+    std::string out;
+    out.reserve(16 + len_str.size() + 1 + attr.size() + 1);
+    out.append("idx:Metadata:av:");
+    out.append(len_str);
+    out.push_back(':');
+    out.append(attr);
+    out.push_back('\x1f');
+    return out;
+}
+
+/// AVU attribute+value secondary index key (length-prefixed to prevent separator injection):
+/// "idx:Metadata:av:<attr.size()>:<attr>\x1f<value>"
 [[nodiscard]] inline std::string index_key_avu_av(std::string_view attr,
                                                   std::string_view value) {
+    const std::string len_str = std::to_string(attr.size());
     std::string out;
-    out.reserve(16 + attr.size() + 1 + value.size());
+    out.reserve(16 + len_str.size() + 1 + attr.size() + 1 + value.size());
     out.append("idx:Metadata:av:");
+    out.append(len_str);
+    out.push_back(':');
     out.append(attr);
     out.push_back('\x1f');
     out.append(value);

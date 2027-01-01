@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -193,6 +194,10 @@ struct ResultSet {
             return;
         }
         const uint32_t nrows = bv.arr_size(*rows_arr_ofs);
+        const size_t max_possible_rows = bv.size() / morphe::config::node_size;
+        if (nrows > max_possible_rows) {
+            return;
+        }
         row_offsets.reserve(nrows);
         for (uint32_t i = 0; i < nrows; ++i) {
             if (auto r_ofs = bv.arr_try_get_arr(*rows_arr_ofs, i)) {
@@ -223,6 +228,9 @@ struct ResultSet {
     }
 
     [[nodiscard]] std::string_view get_field(size_t row, size_t col_idx) const noexcept {
+        if (col_idx > std::numeric_limits<uint32_t>::max()) {
+            return {};
+        }
         if (row < row_offsets.size()) {
             const morphe::BufferView bv = raw_buffer.view();
             if (auto sv = bv.arr_try_get_str(row_offsets[row], static_cast<uint32_t>(col_idx))) {
@@ -250,7 +258,7 @@ struct ResultSet {
 // Morphe (Lite3) Serialization / Deserialization Helpers
 // ============================================================================
 
-inline morphe::Buffer serialize_data_object(const data_object& obj) {
+[[nodiscard]] inline morphe::Buffer serialize_data_object(const data_object& obj) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -274,10 +282,10 @@ inline morphe::Buffer serialize_data_object(const data_object& obj) {
     return buf;
 }
 
-inline data_object deserialize_data_object(morphe::BufferView bv) {
+[[nodiscard]] inline data_object deserialize_data_object(morphe::BufferView bv) {
     using namespace morphe::literals;
     data_object obj;
-    if (bv.empty()) return obj;
+    if (bv.size() < morphe::config::node_size) return obj;
     if (auto v = bv.try_get_i64(0, "id"_hk))  obj.id = static_cast<data_id_t>(*v);
     if (auto v = bv.try_get_i64(0, "cid"_hk)) obj.coll_id = static_cast<coll_id_t>(*v);
     if (auto v = bv.try_get_str(0, "n"_hk))   obj.name.assign(*v);
@@ -298,7 +306,7 @@ inline data_object deserialize_data_object(morphe::BufferView bv) {
     return obj;
 }
 
-inline morphe::Buffer serialize_replica(const replica& repl) {
+[[nodiscard]] inline morphe::Buffer serialize_replica(const replica& repl) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -316,10 +324,10 @@ inline morphe::Buffer serialize_replica(const replica& repl) {
     return buf;
 }
 
-inline replica deserialize_replica(morphe::BufferView bv) {
+[[nodiscard]] inline replica deserialize_replica(morphe::BufferView bv) {
     using namespace morphe::literals;
     replica repl;
-    if (bv.empty()) return repl;
+    if (bv.size() < morphe::config::node_size) return repl;
     if (auto v = bv.try_get_i64(0, "did"_hk)) repl.data_id = static_cast<data_id_t>(*v);
     if (auto v = bv.try_get_i64(0, "rn"_hk))  repl.replica_number = static_cast<uint32_t>(*v);
     if (auto v = bv.try_get_i64(0, "rid"_hk)) repl.resource_id = static_cast<resc_id_t>(*v);
@@ -334,7 +342,7 @@ inline replica deserialize_replica(morphe::BufferView bv) {
     return repl;
 }
 
-inline morphe::Buffer serialize_collection(const collection& coll) {
+[[nodiscard]] inline morphe::Buffer serialize_collection(const collection& coll) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -354,10 +362,10 @@ inline morphe::Buffer serialize_collection(const collection& coll) {
     return buf;
 }
 
-inline collection deserialize_collection(morphe::BufferView bv) {
+[[nodiscard]] inline collection deserialize_collection(morphe::BufferView bv) {
     using namespace morphe::literals;
     collection coll;
-    if (bv.empty()) return coll;
+    if (bv.size() < morphe::config::node_size) return coll;
     if (auto v = bv.try_get_i64(0, "id"_hk))  coll.id = static_cast<coll_id_t>(*v);
     if (auto v = bv.try_get_i64(0, "pid"_hk)) coll.parent_id = static_cast<coll_id_t>(*v);
     if (auto v = bv.try_get_str(0, "n"_hk))   coll.name.assign(*v);
@@ -374,7 +382,7 @@ inline collection deserialize_collection(morphe::BufferView bv) {
     return coll;
 }
 
-inline morphe::Buffer serialize_user(const user& u) {
+[[nodiscard]] inline morphe::Buffer serialize_user(const user& u) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -390,10 +398,10 @@ inline morphe::Buffer serialize_user(const user& u) {
     return buf;
 }
 
-inline user deserialize_user(morphe::BufferView bv) {
+[[nodiscard]] inline user deserialize_user(morphe::BufferView bv) {
     using namespace morphe::literals;
     user u;
-    if (bv.empty()) return u;
+    if (bv.size() < morphe::config::node_size) return u;
     if (auto v = bv.try_get_i64(0, "id"_hk)) u.id = static_cast<user_id_t>(*v);
     if (auto v = bv.try_get_str(0, "n"_hk))  u.name.assign(*v);
     if (auto v = bv.try_get_str(0, "z"_hk))  u.zone.assign(*v);
@@ -406,7 +414,7 @@ inline user deserialize_user(morphe::BufferView bv) {
     return u;
 }
 
-inline morphe::Buffer serialize_resource(const resource& r) {
+[[nodiscard]] inline morphe::Buffer serialize_resource(const resource& r) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -424,10 +432,10 @@ inline morphe::Buffer serialize_resource(const resource& r) {
     return buf;
 }
 
-inline resource deserialize_resource(morphe::BufferView bv) {
+[[nodiscard]] inline resource deserialize_resource(morphe::BufferView bv) {
     using namespace morphe::literals;
     resource r;
-    if (bv.empty()) return r;
+    if (bv.size() < morphe::config::node_size) return r;
     if (auto v = bv.try_get_i64(0, "id"_hk))  r.id = static_cast<resc_id_t>(*v);
     if (auto v = bv.try_get_str(0, "n"_hk))   r.name.assign(*v);
     if (auto v = bv.try_get_str(0, "t"_hk))   r.type.assign(*v);
@@ -442,7 +450,7 @@ inline resource deserialize_resource(morphe::BufferView bv) {
     return r;
 }
 
-inline morphe::Buffer serialize_avu(const avu& m) {
+[[nodiscard]] inline morphe::Buffer serialize_avu(const avu& m) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -455,10 +463,10 @@ inline morphe::Buffer serialize_avu(const avu& m) {
     return buf;
 }
 
-inline avu deserialize_avu(morphe::BufferView bv) {
+[[nodiscard]] inline avu deserialize_avu(morphe::BufferView bv) {
     using namespace morphe::literals;
     avu m;
-    if (bv.empty()) return m;
+    if (bv.size() < morphe::config::node_size) return m;
     if (auto v = bv.try_get_i64(0, "id"_hk)) m.id = static_cast<meta_id_t>(*v);
     if (auto v = bv.try_get_str(0, "a"_hk))  m.attribute.assign(*v);
     if (auto v = bv.try_get_str(0, "v"_hk))  m.value.assign(*v);
@@ -468,7 +476,7 @@ inline avu deserialize_avu(morphe::BufferView bv) {
     return m;
 }
 
-inline morphe::Buffer serialize_zone(const zone& z) {
+[[nodiscard]] inline morphe::Buffer serialize_zone(const zone& z) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -482,10 +490,10 @@ inline morphe::Buffer serialize_zone(const zone& z) {
     return buf;
 }
 
-inline zone deserialize_zone(morphe::BufferView bv) {
+[[nodiscard]] inline zone deserialize_zone(morphe::BufferView bv) {
     using namespace morphe::literals;
     zone z;
-    if (bv.empty()) return z;
+    if (bv.size() < morphe::config::node_size) return z;
     if (auto v = bv.try_get_i64(0, "id"_hk))   z.id = static_cast<zone_id_t>(*v);
     if (auto v = bv.try_get_str(0, "n"_hk))    z.name.assign(*v);
     if (auto v = bv.try_get_str(0, "t"_hk))    z.type.assign(*v);
@@ -496,7 +504,7 @@ inline zone deserialize_zone(morphe::BufferView bv) {
     return z;
 }
 
-inline morphe::Buffer serialize_rule_exec(const rule_exec& re) {
+[[nodiscard]] inline morphe::Buffer serialize_rule_exec(const rule_exec& re) {
     using namespace morphe::literals;
     morphe::Buffer buf;
     buf.init_object();
@@ -519,10 +527,10 @@ inline morphe::Buffer serialize_rule_exec(const rule_exec& re) {
     return buf;
 }
 
-inline rule_exec deserialize_rule_exec(morphe::BufferView bv) {
+[[nodiscard]] inline rule_exec deserialize_rule_exec(morphe::BufferView bv) {
     using namespace morphe::literals;
     rule_exec re;
-    if (bv.empty()) return re;
+    if (bv.size() < morphe::config::node_size) return re;
     if (auto v = bv.try_get_i64(0, "id"_hk))   re.id = static_cast<rule_id_t>(*v);
     if (auto v = bv.try_get_str(0, "n"_hk))    re.name.assign(*v);
     if (auto v = bv.try_get_str(0, "rfp"_hk))  re.rei_file_path.assign(*v);

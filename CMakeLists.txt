@@ -61,7 +61,7 @@ if(NOT TARGET morphekv_engine)
     endif()
     set(MORPHEKV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(MORPHE_DIR "${MORPHE_DIR}" CACHE PATH "" FORCE)
-    add_subdirectory("${MORPHEKV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_morphekv")
+    add_subdirectory("${MORPHEKV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_morphekv" EXCLUDE_FROM_ALL)
 endif()
 
 # 2. Project Dendron
@@ -73,9 +73,14 @@ if(NOT TARGET dendron_lens_lite3)
     set(DENDRON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(DENDRON_ENABLE_Z3 ${MORPHEKVG_PLUGIN_ENABLE_Z3} CACHE BOOL "" FORCE)
     set(LITE3CPP_DIR "${MORPHE_DIR}" CACHE PATH "" FORCE)
-    if(Z3_FOUND AND Z3_INCLUDE_DIRS)
-        list(GET Z3_INCLUDE_DIRS 0 _z3_inc_dir)
-        set(Z3_INCLUDE_DIR "${_z3_inc_dir}" CACHE PATH "" FORCE)
+    if(Z3_FOUND)
+        if(Z3_INCLUDE_DIRS)
+            list(GET Z3_INCLUDE_DIRS 0 _z3_inc_dir)
+            set(Z3_INCLUDE_DIR "${_z3_inc_dir}" CACHE PATH "" FORCE)
+        endif()
+        if(Z3_LIBRARY_DIRS)
+            set(Z3_LIB "${Z3_LIBRARY_DIRS}" CACHE PATH "" FORCE)
+        endif()
     endif()
     add_subdirectory("${DENDRON_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_dendron")
 endif()
@@ -187,9 +192,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin/db_plugin.cpp")
 
     add_custom_command(TARGET irods_database_plugin_morphekvg POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E create_symlink
-            "libmorphekvg.so"
-            "${CMAKE_CURRENT_BINARY_DIR}/libl3kvg.so"
-        COMMENT "Creating compatibility symlink libl3kvg.so -> libmorphekvg.so"
+            "$<TARGET_FILE_NAME:irods_database_plugin_morphekvg>"
+            "$<TARGET_FILE_DIR:irods_database_plugin_morphekvg>/libl3kvg.so"
+        COMMENT "Creating compatibility symlink libl3kvg.so -> $<TARGET_FILE_NAME:irods_database_plugin_morphekvg>"
     )
 
     install(TARGETS irods_database_plugin_morphekvg
@@ -201,7 +206,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin/db_plugin.cpp")
             COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
                 libmorphekvg.so
                 \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database/libl3kvg.so\"
+            RESULT_VARIABLE _symlink_rc
         )
+        if(NOT _symlink_rc EQUAL 0)
+            message(FATAL_ERROR \"Failed to create compatibility symlink libl3kvg.so (rc=\${_symlink_rc})\")
+        endif()
     ")
 endif()
 
@@ -256,23 +265,34 @@ macro(add_morphekvg_test name)
     target_link_libraries(${name} PRIVATE
         irods_morphekvg_core
         ${_morphekvg_gtest_main}
-        ${CMAKE_DL_LIBS}
     )
     target_compile_definitions(${name} PRIVATE
         MORPHEKVG_SERVER_BIN="$<TARGET_FILE:morphekvg_server>"
     )
     add_dependencies(${name} morphekvg_server)
-    if(TARGET irods_database_plugin_morphekvg)
-        target_compile_definitions(${name} PRIVATE
-            MORPHEKVG_PLUGIN_SO="$<TARGET_FILE:irods_database_plugin_morphekvg>"
-            MORPHEKVG_COMPAT_PLUGIN_SO="${CMAKE_CURRENT_BINARY_DIR}/libl3kvg.so"
-        )
-        add_dependencies(${name} irods_database_plugin_morphekvg)
-    endif()
     if(NOT MSVC)
         target_compile_options(${name} PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME ${name} COMMAND ${name} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endmacro()
+
+macro(add_morphekvg_plugin_test name)
+    add_morphekvg_test(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE
+        irods_common
+        irods_server
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_definitions(${name} PRIVATE
+        MORPHEKVG_ENABLE_PLUGIN_FIXTURE=1
+    )
+    if(TARGET irods_database_plugin_morphekvg)
+        target_compile_definitions(${name} PRIVATE
+            MORPHEKVG_PLUGIN_SO="$<TARGET_FILE:irods_database_plugin_morphekvg>"
+            MORPHEKVG_COMPAT_PLUGIN_SO="$<TARGET_FILE_DIR:irods_database_plugin_morphekvg>/libl3kvg.so"
+        )
+        add_dependencies(${name} irods_database_plugin_morphekvg)
+    endif()
 endmacro()
 
 # Registered Test Targets
@@ -292,6 +312,7 @@ set(CPACK_DEBIAN_PACKAGE_MAINTAINER "iRODS Consortium <support@irods.org>")
 set(CPACK_DEBIAN_PACKAGE_SECTION "contrib/science")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "irods-server (>= 5.1.0), irods-runtime (>= 5.1.0), libzmq5, libzstd1")
 set(CPACK_DEBIAN_PACKAGE_PROVIDES "irods-database-plugin-l3kvg")
 set(CPACK_DEBIAN_PACKAGE_REPLACES "irods-database-plugin-l3kvg")

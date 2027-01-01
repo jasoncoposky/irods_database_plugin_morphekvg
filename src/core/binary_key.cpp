@@ -1,11 +1,18 @@
 #include "irods/morphekvg/binary_key.hpp"
 
-#include <cctype>
-#include <string>
+#include <array>
+#include <cstring>
+#include <vector>
 
 namespace irods::morphekvg_catalog {
 
 namespace {
+
+constexpr unsigned char to_lower_ascii(unsigned char c) noexcept {
+    return (c >= static_cast<unsigned char>('A') && c <= static_cast<unsigned char>('Z'))
+               ? static_cast<unsigned char>(c - static_cast<unsigned char>('A') + static_cast<unsigned char>('a'))
+               : c;
+}
 
 bool iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) {
@@ -14,7 +21,7 @@ bool iequals(std::string_view a, std::string_view b) noexcept {
     for (size_t i = 0; i < a.size(); ++i) {
         const auto ca = static_cast<unsigned char>(a[i]);
         const auto cb = static_cast<unsigned char>(b[i]);
-        if (std::tolower(ca) != std::tolower(cb)) {
+        if (to_lower_ascii(ca) != to_lower_ascii(cb)) {
             return false;
         }
     }
@@ -27,11 +34,26 @@ snowflake_id_t make_snowflake_id_from_key(
     uint16_t cluster_id,
     EntityType type,
     std::string_view key) {
-    std::string buf;
-    buf.reserve(1 + key.size());
-    buf.push_back(static_cast<char>(static_cast<uint8_t>(type)));
-    buf.append(key);
-    const uint64_t hash = XXH3_64bits(buf.data(), buf.size());
+    constexpr size_t kHeaderSize = 2;
+    constexpr size_t kStackBufSize = 128;
+    const size_t total_size = kHeaderSize + key.size();
+
+    uint64_t hash = 0;
+    if (total_size <= kStackBufSize) {
+        std::array<uint8_t, kStackBufSize> stack_buf{};
+        stack_buf[0] = 0x01u;
+        stack_buf[1] = static_cast<uint8_t>(type);
+        if (!key.empty()) {
+            std::memcpy(stack_buf.data() + kHeaderSize, key.data(), key.size());
+        }
+        hash = XXH3_64bits(stack_buf.data(), total_size);
+    } else {
+        std::vector<uint8_t> heap_buf(total_size);
+        heap_buf[0] = 0x01u;
+        heap_buf[1] = static_cast<uint8_t>(type);
+        std::memcpy(heap_buf.data() + kHeaderSize, key.data(), key.size());
+        hash = XXH3_64bits(heap_buf.data(), total_size);
+    }
     return morphekvg::FederationID::pack(cluster_id, hash);
 }
 
