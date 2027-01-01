@@ -180,55 +180,55 @@ endif()
 
 # ============================================================================
 # Shared Database Plugin Target (libmorphekvg.so + libl3kvg.so compat symlink)
-# Guarded until Task 4 creates src/plugin/db_plugin.cpp.
 # ============================================================================
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin/db_plugin.cpp")
-    add_library(irods_database_plugin_morphekvg SHARED
-        src/plugin/db_plugin.cpp
-        src/plugin/db_ops_lifecycle.cpp
-        src/plugin/db_ops_query.cpp
-        src/plugin/db_ops_dml.cpp
-    )
-    set_target_properties(irods_database_plugin_morphekvg PROPERTIES
-        PREFIX "lib"
-        OUTPUT_NAME "morphekvg"
-    )
-    target_compile_definitions(irods_database_plugin_morphekvg PRIVATE IRODS_SERVER)
-    target_link_libraries(irods_database_plugin_morphekvg PRIVATE
-        irods_morphekvg_core
-        morphekvg::engine
-        irods_common
-        irods_server
-        fmt::fmt
-        ${CMAKE_DL_LIBS}
-    )
-    if(NOT MSVC)
-        target_compile_options(irods_database_plugin_morphekvg PRIVATE -Wall -Wextra)
-    endif()
-
-    add_custom_command(TARGET irods_database_plugin_morphekvg POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E create_symlink
-            "$<TARGET_FILE_NAME:irods_database_plugin_morphekvg>"
-            "$<TARGET_FILE_DIR:irods_database_plugin_morphekvg>/libl3kvg.so"
-        COMMENT "Creating compatibility symlink libl3kvg.so -> $<TARGET_FILE_NAME:irods_database_plugin_morphekvg>"
-    )
-
-    install(TARGETS irods_database_plugin_morphekvg
-        LIBRARY DESTINATION lib/irods/plugins/database
-    )
-    install(CODE "
-        file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database\")
-        execute_process(
-            COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
-                libmorphekvg.so
-                \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database/libl3kvg.so\"
-            RESULT_VARIABLE _symlink_rc
-        )
-        if(NOT _symlink_rc EQUAL 0)
-            message(FATAL_ERROR \"Failed to create compatibility symlink libl3kvg.so (rc=\${_symlink_rc})\")
-        endif()
-    ")
+add_library(irods_database_plugin_morphekvg SHARED
+    src/plugin/db_plugin.cpp
+    src/plugin/db_ops_lifecycle.cpp
+    src/plugin/db_ops_query.cpp
+    src/plugin/db_ops_dml.cpp
+)
+set_target_properties(irods_database_plugin_morphekvg PROPERTIES
+    PREFIX "lib"
+    OUTPUT_NAME "morphekvg"
+)
+target_compile_definitions(irods_database_plugin_morphekvg PRIVATE IRODS_SERVER)
+target_link_libraries(irods_database_plugin_morphekvg PRIVATE
+    irods_morphekvg_core
+    morphekvg::engine
+    irods_common
+    irods_server
+    fmt::fmt
+    ${CMAKE_DL_LIBS}
+)
+if(MORPHEKVG_PLUGIN_ENABLE_Z3 AND TARGET dendron_smt_z3)
+    target_link_libraries(irods_database_plugin_morphekvg PRIVATE dendron_smt_z3)
 endif()
+if(NOT MSVC)
+    target_compile_options(irods_database_plugin_morphekvg PRIVATE -Wall -Wextra)
+endif()
+
+add_custom_command(TARGET irods_database_plugin_morphekvg POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink
+        "$<TARGET_FILE_NAME:irods_database_plugin_morphekvg>"
+        "$<TARGET_FILE_DIR:irods_database_plugin_morphekvg>/libl3kvg.so"
+    COMMENT "Creating compatibility symlink libl3kvg.so -> $<TARGET_FILE_NAME:irods_database_plugin_morphekvg>"
+)
+
+install(TARGETS irods_database_plugin_morphekvg
+    LIBRARY DESTINATION lib/irods/plugins/database
+)
+install(CODE "
+    file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database\")
+    execute_process(
+        COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
+            libmorphekvg.so
+            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/irods/plugins/database/libl3kvg.so\"
+        RESULT_VARIABLE _symlink_rc
+    )
+    if(NOT _symlink_rc EQUAL 0)
+        message(FATAL_ERROR \"Failed to create compatibility symlink libl3kvg.so (rc=\${_symlink_rc})\")
+    endif()
+")
 
 install(TARGETS morphekvg_server
     RUNTIME DESTINATION bin
@@ -311,7 +311,7 @@ macro(add_morphekvg_plugin_test name)
     endif()
 endmacro()
 
-# Registered Test Targets
+# Registered Core/Compiler/Catalog Test Targets (7 suites)
 add_morphekvg_test(test_core_models_and_fixture tests/test_core_models_and_fixture.cpp)
 add_morphekvg_test(test_dendron_compiler tests/test_dendron_compiler.cpp)
 add_morphekvg_test(test_z3_contradiction_short_circuit tests/test_z3_contradiction_short_circuit.cpp)
@@ -319,6 +319,23 @@ add_morphekvg_test(test_catalog_entities_and_dml tests/test_catalog_entities_and
 add_morphekvg_test(test_property_index_avu_ranges tests/test_property_index_avu_ranges.cpp)
 add_morphekvg_test(test_dendron_pushdown_and_lens tests/test_dendron_pushdown_and_lens.cpp)
 add_morphekvg_test(test_subtree_walk_and_batch_delete tests/test_subtree_walk_and_batch_delete.cpp)
+
+# Registered Plugin GTest Suites (15 suites, ALL against real ephemeral morphekvg_server)
+add_morphekvg_plugin_test(test_plugin_dendron_ast tests/test_plugin_dendron_ast.cpp)
+add_morphekvg_plugin_test(test_plugin_identity tests/test_plugin_identity.cpp)
+add_morphekvg_plugin_test(test_plugin_data tests/test_plugin_data.cpp)
+add_morphekvg_plugin_test(test_plugin_acls tests/test_plugin_acls.cpp)
+add_morphekvg_plugin_test(test_plugin_metadata tests/test_plugin_metadata.cpp)
+add_morphekvg_plugin_test(test_plugin_collections tests/test_plugin_collections.cpp)
+add_morphekvg_plugin_test(test_plugin_resources tests/test_plugin_resources.cpp)
+add_morphekvg_plugin_test(test_plugin_federation tests/test_plugin_federation.cpp)
+add_morphekvg_plugin_test(test_plugin_misc tests/test_plugin_misc.cpp)
+add_morphekvg_plugin_test(test_plugin_environment tests/test_plugin_environment.cpp)
+add_morphekvg_plugin_test(test_plugin_genquery2 tests/test_plugin_genquery2.cpp)
+add_morphekvg_plugin_test(test_repro_imkdir tests/test_repro_imkdir.cpp)
+add_morphekvg_plugin_test(test_repro_icp tests/test_repro_icp.cpp)
+add_morphekvg_plugin_test(test_e2e_lite3_zero_copy_benchmark tests/test_e2e_lite3_zero_copy_benchmark.cpp)
+add_morphekvg_plugin_test(test_real_morphekvg_integration tests/test_real_morphekvg_integration.cpp)
 
 # ============================================================================
 # CPack (.deb) Packaging Configuration
