@@ -213,11 +213,29 @@ TEST(Z3ContradictionShortCircuit, SatisfiableAndLikeQueriesAreNotUnsat) {
         EXPECT_FALSE(cq.is_unsat);
     }
 
-    // 9. Z3 soundness: large i64 (> 2^53) mixed with f64 fails open due to IEEE-754 double rounding
+    // 9. Z3 soundness: large i64 (|v| >= 2^53) fails open due to IEEE-754 double rounding
     {
         const auto ast = b::select({"DATA_NAME"})
                              .where(b::col("DATA_ID") == "9007199254740993" &&
                                     b::col("DATA_ID") == "9007199254740992.0")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+    }
+    // Boundary at exact 2^53: 9007199254740993 > 9007199254740992 AND rounds to 9007199254740992.0
+    {
+        const auto ast = b::select({"DATA_NAME"})
+                             .where(b::col("DATA_ID") == "9007199254740992.0" &&
+                                    b::col("DATA_ID") > "9007199254740992")
+                             .build_dendron();
+        const CompiledQuery cq = compiler.compile_select(ast);
+        EXPECT_FALSE(cq.is_unsat);
+    }
+    // Float64-stored field compared against two large i64 literals without an explicit f64 literal
+    {
+        const auto ast = b::select({"SLD_RESC_NAME"})
+                             .where(b::col("SLD_LOAD_FACTOR") == "9007199254740992" &&
+                                    b::col("SLD_LOAD_FACTOR") == "9007199254740993")
                              .build_dendron();
         const CompiledQuery cq = compiler.compile_select(ast);
         EXPECT_FALSE(cq.is_unsat);

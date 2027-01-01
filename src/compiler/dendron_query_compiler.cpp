@@ -1276,7 +1276,6 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
         enum class FieldSort : uint8_t { Unknown = 0, Real = 1, String = 2, Conflict = 3 };
         struct FieldInfo {
             FieldSort sort = FieldSort::Unknown;
-            bool has_f64 = false;
         };
         std::unordered_map<std::string, FieldInfo> field_info;
 
@@ -1314,12 +1313,8 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                 continue;
             }
             FieldSort rhs_sort = FieldSort::Unknown;
-            bool rhs_is_f64 = false;
-            if (rhs.op() == rids.lit_i64) {
+            if (rhs.op() == rids.lit_i64 || rhs.op() == rids.lit_f64) {
                 rhs_sort = FieldSort::Real;
-            } else if (rhs.op() == rids.lit_f64) {
-                rhs_sort = FieldSort::Real;
-                rhs_is_f64 = true;
             } else if (rhs.op() == rids.lit_str) {
                 rhs_sort = FieldSort::String;
             } else {
@@ -1329,9 +1324,6 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
             const std::string fkey = make_field_key(lhs);
             auto& slot = field_info[fkey];
             slot.sort = merge_sort(slot.sort, rhs_sort);
-            if (rhs_is_f64) {
-                slot.has_f64 = true;
-            }
             if (slot.sort == FieldSort::Conflict) {
                 return false;
             }
@@ -1389,7 +1381,7 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
             return false;
         };
 
-        const auto is_large_i64_mixed_cmp = [&](dendron::NodeView node) -> bool {
+        const auto is_large_i64_cmp = [&](dendron::NodeView node) -> bool {
             const dendron::OpId op = node.op();
             const bool is_cmp = (op == rids.cmp_eq || op == rids.cmp_neq || op == rids.cmp_lt ||
                                  op == rids.cmp_lte || op == rids.cmp_gt || op == rids.cmp_gte);
@@ -1401,16 +1393,12 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
             if (lhs.op() != rids.row_field || rhs.op() != rids.lit_i64) {
                 return false;
             }
-            const auto it = field_info.find(make_field_key(lhs));
-            if (it == field_info.end() || !it->second.has_f64) {
-                return false;
-            }
             const dendron::AttrEntry* val_attr = rhs.find_attr("value");
             if (val_attr == nullptr || val_attr->value.type_id() != dendron::kTypeInt64) {
                 return false;
             }
             const int64_t iv = val_attr->value.as_i64();
-            return iv > kMaxExactDoubleInt || iv < -kMaxExactDoubleInt;
+            return iv >= kMaxExactDoubleInt || iv <= -kMaxExactDoubleInt;
         };
 
         auto lower_pred_node = [&](auto&& self, dendron::NodeId nid) -> dendron::smt::LowerResult {
@@ -1426,10 +1414,10 @@ bool check_row_predicate_unsat_z3(const dendron::AstModule& pred_mod) noexcept {
                 return dendron::smt::LowerResult::success(lctx.bool_var(uvar), true);
             }
 
-            // Over-approximate comparisons involving i64 literals outside exact IEEE-754 double
-            // precision (|v| > 2^53) on fields that also compare against f64 literals, matching
-            // BytecodeVM's i64->f64 mixed comparison rounding.
-            if (is_large_i64_mixed_cmp(nv)) {
+            // Over-approximate comparisons involving i64 literals at or outside exact IEEE-754
+            // double precision (|v| >= 2^53), matching BytecodeVM's i64->f64 promotion semantics
+            // even when a Float64-stored field is compared against two large integer literals.
+            if (is_large_i64_cmp(nv)) {
                 lctx.mark_uninterpreted();
                 const std::string uvar = "__uninterp_i64_f64_" + std::to_string(nid);
                 return dendron::smt::LowerResult::success(lctx.bool_var(uvar), true);
