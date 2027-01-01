@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -279,6 +280,34 @@ inline void append_avu_pidx_puts(morphekvg::MutationBatch& batch,
     }
 }
 
+[[nodiscard]] inline bool is_valid_lite3_object(std::span<const uint8_t> bytes) noexcept {
+    if (bytes.data() == nullptr || bytes.size() < morphe::config::node_size) {
+        return false;
+    }
+    morphe::PackedNodeLayout root{};
+    std::memcpy(&root, bytes.data(), sizeof(root));
+    const morphe::NodeView nv(&root);
+    return nv.type() == morphe::Type::Object &&
+           nv.key_count() <= morphe::config::node_key_count &&
+           nv.size() <= bytes.size();
+}
+
+[[nodiscard]] inline bool is_valid_lite3_object(std::string_view bytes) noexcept {
+    return is_valid_lite3_object(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
+}
+
+[[nodiscard]] inline bool is_valid_lite3_object(morphe::BufferView bv) noexcept {
+    return is_valid_lite3_object(std::span<const uint8_t>(bv.data(), bv.size()));
+}
+
+[[nodiscard]] inline std::optional<morphe::Buffer> make_validated_buffer(std::string_view bytes) {
+    if (!is_valid_lite3_object(bytes)) {
+        return std::nullopt;
+    }
+    return morphe::Buffer(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+}
+
 inline void append_avu_pidx_dels(morphekvg::MutationBatch& batch,
                                  std::string_view scope,
                                  std::string_view attr,
@@ -299,6 +328,61 @@ inline void append_avu_pidx_dels(morphekvg::MutationBatch& batch,
     }
     if (!unit.empty()) {
         if (const std::string uk = pidx_unit_key(scope, attr, unit, entity_hex); !uk.empty()) {
+            batch.del_raw(uk);
+        }
+    }
+}
+
+inline void remove_pidx_if_unshared(morphekvg::MutationBatch& batch,
+                                    std::string_view scope,
+                                    snowflake_id_t target_sid,
+                                    const avu& removed,
+                                    const std::vector<avu>& remaining) {
+    if (scope.empty() || removed.attribute.empty() || target_sid == 0) {
+        return;
+    }
+    const std::string entity_hex = format_hex64(target_sid);
+
+    bool share_str = false;
+    bool share_num = false;
+    bool share_unit = false;
+
+    const auto rem_num = try_parse_strict_double(removed.value);
+    const std::string rem_num_hex =
+        rem_num.has_value() ? morphekvg::PropertyIndex::encode_sortable_double(*rem_num) : std::string{};
+
+    for (const auto& other : remaining) {
+        if (other.attribute != removed.attribute) continue;
+        if (other.value == removed.value) {
+            share_str = true;
+        }
+        if (rem_num.has_value()) {
+            if (const auto onum = try_parse_strict_double(other.value); onum.has_value()) {
+                if (morphekvg::PropertyIndex::encode_sortable_double(*onum) == rem_num_hex) {
+                    share_num = true;
+                }
+            }
+        }
+        if (!removed.units.empty() && other.units == removed.units) {
+            share_unit = true;
+        }
+    }
+
+    if (!share_str) {
+        if (const std::string sk = pidx_str_key(scope, removed.attribute, removed.value, entity_hex);
+            !sk.empty()) {
+            batch.del_raw(sk);
+        }
+    }
+    if (rem_num.has_value() && !share_num) {
+        if (const std::string nk = pidx_num_key(scope, removed.attribute, *rem_num, entity_hex);
+            !nk.empty()) {
+            batch.del_raw(nk);
+        }
+    }
+    if (!removed.units.empty() && !share_unit) {
+        if (const std::string uk = pidx_unit_key(scope, removed.attribute, removed.units, entity_hex);
+            !uk.empty()) {
             batch.del_raw(uk);
         }
     }
@@ -338,7 +422,10 @@ inline void append_avu_pidx_dels(morphekvg::MutationBatch& batch,
     }
     if (c == "own") return 1200;
     if (const auto num = parse_i64_dec(c)) {
-        return static_cast<int>(*num);
+        if (*num >= 0 && *num <= std::numeric_limits<int>::max()) {
+            return static_cast<int>(*num);
+        }
+        return 0;
     }
     return 0;
 }
@@ -419,6 +506,7 @@ public:
     ~CatalogImpl();
 
     CatalogConfig cfg;
+    mutable std::shared_mutex zone_mu;
     uint64_t instance_id = 0;
     std::unique_ptr<morphekvg::RemoteClient> client;
     std::atomic<bool> connected{false};
@@ -427,6 +515,16 @@ public:
 
     std::mutex ticket_session_mu;
     std::unordered_set<std::string> ticket_session_files;
+
+    [[nodiscard]] std::string local_zone() const {
+        std::shared_lock<std::shared_mutex> lk(zone_mu);
+        return cfg.local_zone_name;
+    }
+
+    void set_local_zone(std::string_view new_zone) {
+        std::unique_lock<std::shared_mutex> lk(zone_mu);
+        cfg.local_zone_name.assign(new_zone);
+    }
 
     // ---- Tracked RemoteClient RPC wrappers ----
 
@@ -439,7 +537,11 @@ public:
     [[nodiscard]] std::optional<morphe::Buffer> rpc_get_node_payload(uint32_t cid, uint64_t vid) {
         if (!client) return std::nullopt;
         rpc_count.fetch_add(1, std::memory_order_relaxed);
-        return client->get_node_payload(cid, vid);
+        auto buf = client->get_node_payload(cid, vid);
+        if (buf && !detail::is_valid_lite3_object(buf->view())) {
+            return std::nullopt;
+        }
+        return buf;
     }
 
     [[nodiscard]] std::optional<std::string> rpc_get_node_payload_raw(uint32_t cid, uint64_t vid) {
@@ -517,11 +619,14 @@ public:
         return client->atomic_incr(cid, key, delta);
     }
 
-    [[nodiscard]] std::vector<morphekvg::GraphReadResult> rpc_execute_multi_read(
+    [[nodiscard]] std::optional<std::vector<morphekvg::GraphReadResult>> rpc_execute_multi_read(
         uint32_t cid,
         std::span<const morphekvg::GraphReadOp> ops) {
         std::vector<morphekvg::GraphReadResult> all;
-        if (!client || ops.empty()) {
+        if (!client) {
+            return std::nullopt;
+        }
+        if (ops.empty()) {
             return all;
         }
         all.reserve(ops.size());
@@ -530,7 +635,7 @@ public:
             rpc_count.fetch_add(1, std::memory_order_relaxed);
             auto part = client->execute_multi_read(cid, ops.subspan(i, n));
             if (part.size() != n) {
-                part.resize(n);
+                return std::nullopt;
             }
             for (auto& r : part) {
                 all.push_back(std::move(r));
@@ -572,6 +677,9 @@ public:
         }
         const bool ok = rpc_execute_batch(cfg.local_cluster_id, batch);
         batch.clear();
+        if (ok) {
+            CatalogStore::bump_write_generation();
+        }
         return ok;
     }
 
@@ -583,5 +691,43 @@ public:
         return make_snowflake_id(cfg.local_cluster_id, type, irods_id);
     }
 };
+
+namespace detail {
+
+struct AttachedAvu {
+    snowflake_id_t meta_sid = 0;
+    avu data;
+};
+
+[[nodiscard]] inline std::optional<std::vector<AttachedAvu>> fetch_attached_avus(
+    CatalogImpl& impl,
+    snowflake_id_t target_sid) {
+    std::vector<AttachedAvu> out;
+    const auto meta_sids = impl.rpc_get_neighbors(impl.local_cluster(), target_sid, "HAS_METADATA");
+    if (meta_sids.empty()) {
+        return out;
+    }
+    std::vector<morphekvg::GraphReadOp> ops;
+    ops.reserve(meta_sids.size());
+    for (uint64_t msid : meta_sids) {
+        ops.push_back({morphekvg::GraphReadKind::NodePayload, msid, "", -999999.0, 1});
+    }
+    auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+    if (!res_opt) {
+        return std::nullopt;
+    }
+    const auto& res = *res_opt;
+    out.reserve(meta_sids.size());
+    for (size_t i = 0; i < meta_sids.size(); ++i) {
+        if (res[i].found && !res[i].bytes.empty()) {
+            if (auto mb = make_validated_buffer(res[i].bytes)) {
+                out.push_back(AttachedAvu{meta_sids[i], deserialize_avu(mb->view())});
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace detail
 
 } // namespace irods::morphekvg_catalog

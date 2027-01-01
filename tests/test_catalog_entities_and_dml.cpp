@@ -87,10 +87,16 @@ TEST_F(CatalogEntitiesTest, ZonesLifecycleAndRenameLocalZone) {
     ASSERT_TRUE(store_->delete_zone("remoteZone").ok());
     EXPECT_EQ(store_->get_zone_id("remoteZone"), 0u);
 
-    // Rename local zone updates zone node + root collection path
+    // Rename local zone updates zone node + root collection path + local users' zone & indexes
     ASSERT_TRUE(store_->rename_local_zone("tempZone", "renamedZone").ok());
     EXPECT_EQ(store_->get_local_zone_name(), "renamedZone");
     EXPECT_NE(store_->get_zone_id("renamedZone"), 0u);
+
+    int priv = 0;
+    ASSERT_TRUE(store_->check_auth("rods", "renamedZone", priv).ok());
+    EXPECT_EQ(priv, LOCAL_PRIV_USER_AUTH);
+    EXPECT_NE(store_->resolve_user("rods", "renamedZone"), 0u);
+    EXPECT_EQ(store_->resolve_user("rods", "tempZone"), 0u);
 
     snowflake_id_t new_home = 0;
     EntityType et = EntityType::DataObject;
@@ -157,6 +163,12 @@ TEST_F(CatalogEntitiesTest, UsersGroupsPasswordsAndSessionTokens) {
     ASSERT_TRUE(store_->check_auth_credentials("alice", "tempZone", "pam_pw_99", ok).ok());
     EXPECT_FALSE(ok);
 
+    // Negative TTLs must be rejected
+    std::string bad_pw;
+    EXPECT_EQ(store_->make_limited_password("alice", "tempZone", -10, bad_pw).code(), CAT_INVALID_ARGUMENT);
+    EXPECT_EQ(store_->update_pam_password("alice", "tempZone", "pw", -1).code(), CAT_INVALID_ARGUMENT);
+    EXPECT_EQ(store_->make_session_token("alice", "tempZone", "tok_neg", -5).code(), CAT_INVALID_ARGUMENT);
+
     ASSERT_TRUE(store_->remove_user_from_group("alice", "tempZone", "scientists").ok());
     ASSERT_TRUE(store_->delete_user("alice", "tempZone").ok());
     EXPECT_EQ(store_->resolve_user("alice", "tempZone"), 0u);
@@ -185,6 +197,9 @@ TEST_F(CatalogEntitiesTest, ResourcesAndHierarchy) {
 
     ASSERT_TRUE(store_->add_child_resource("ptResc", "replResc", "").ok());
     ASSERT_TRUE(store_->add_child_resource("replResc", "ufsLeaf", "read=1.0").ok());
+    // Duplicate child & ancestor cycle must be rejected
+    EXPECT_EQ(store_->add_child_resource("ptResc", "replResc", "").code(), HIERARCHY_ERROR);
+    EXPECT_EQ(store_->add_child_resource("ufsLeaf", "ptResc", "").code(), HIERARCHY_ERROR);
 
     std::string hier;
     ASSERT_TRUE(store_->get_hierarchy_for_resource("ufsLeaf", hier).ok());
@@ -258,7 +273,19 @@ TEST_F(CatalogEntitiesTest, CollectionsDataObjectsReplicasAndMoves) {
     ASSERT_TRUE(store_->register_replica(r1).ok());
     EXPECT_EQ(store_->get_next_replica_number(did), 2u);
 
+    // Registering a DataObject in a nonexistent collection must fail with CAT_UNKNOWN_COLLECTION
+    {
+        data_object orphan;
+        orphan.name = "orphan.dat";
+        orphan.coll_name = "/tempZone/home/rods/does_not_exist";
+        orphan.owner_name = "rods";
+        data_id_t orphan_id = 0;
+        EXPECT_EQ(store_->register_data_object(orphan, orphan_id).code(), CAT_UNKNOWN_COLLECTION);
+    }
+
     ASSERT_TRUE(store_->finalize_data_object(did, 1, 2048, "sha2:abcd", "1").ok());
+    // Finalizing a nonexistent replica number must fail with CAT_NO_ROWS_FOUND
+    EXPECT_EQ(store_->finalize_data_object(did, 99, 4096, "sha2:nope", "1").code(), CAT_NO_ROWS_FOUND);
     ASSERT_TRUE(store_->update_replica_access_time(did, 1, "01700001234").ok());
     ASSERT_TRUE(store_->unregister_replica(did, 1).ok());
 
@@ -338,11 +365,27 @@ TEST_F(CatalogEntitiesTest, AclsInheritanceGroupsAndTickets) {
     const snowflake_id_t rods_sid = store_->resolve_user("rods", "tempZone");
     ASSERT_TRUE(store_->create_ticket(0, "tkt_xyz_123", "write", data_sid, EntityType::DataObject,
                                       rods_sid, "rods", "/tempZone/home/rods/shared/genome.fa").ok());
-    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "add", "host", "10.0.0.5").ok());
-    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "add", "user", "bob").ok());
-    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "add", "group", "bio_team").ok());
-    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "uses", "2").ok());
-    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "write-byte", "100").ok());
+    // Empty calling_user with is_admin=false MUST be rejected!
+    EXPECT_EQ(store_->modify_ticket("tkt_xyz_123", "add", "host", "10.0.0.5").code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    EXPECT_EQ(store_->delete_ticket("tkt_xyz_123", "", false).code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+
+    // Negative limits and comma-injected CSV values must be rejected
+    EXPECT_EQ(store_->modify_ticket("tkt_xyz_123", "uses", "-1", "", "rods", false).code(),
+              CAT_INVALID_ARGUMENT);
+    EXPECT_EQ(store_->modify_ticket("tkt_xyz_123", "write-file", "-5", "", "rods", false).code(),
+              CAT_INVALID_ARGUMENT);
+    EXPECT_EQ(store_->modify_ticket("tkt_xyz_123", "write-byte", "-10", "", "rods", false).code(),
+              CAT_INVALID_ARGUMENT);
+    EXPECT_EQ(store_->modify_ticket("tkt_xyz_123", "add", "host", "10.0.0.1,10.0.0.2", "rods", false).code(),
+              CAT_INVALID_ARGUMENT);
+
+    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "add", "host", "10.0.0.5", "rods", false).ok());
+    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "add", "user", "bob", "rods", false).ok());
+    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "add", "group", "bio_team", "rods", false).ok());
+    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "uses", "2", "", "rods", false).ok());
+    ASSERT_TRUE(store_->modify_ticket("tkt_xyz_123", "write-byte", "100", "", "rods", false).ok());
 
     std::vector<std::pair<std::string, std::string>> restr;
     ASSERT_TRUE(store_->get_ticket_restrictions("tkt_xyz_123", "host", restr).ok());
@@ -358,6 +401,8 @@ TEST_F(CatalogEntitiesTest, AclsInheritanceGroupsAndTickets) {
     EXPECT_EQ(ttype, "data");
 
     ASSERT_TRUE(store_->check_ticket_access("tkt_xyz_123", data_sid, "write", "bob", "10.0.0.5").ok());
+    EXPECT_EQ(store_->update_ticket_write_bytes("tkt_xyz_123", data_sid, -1).code(),
+              CAT_INVALID_ARGUMENT);
     ASSERT_TRUE(store_->update_ticket_write_bytes("tkt_xyz_123", data_sid, 60).ok());
     EXPECT_EQ(store_->update_ticket_write_bytes("tkt_xyz_123", data_sid, 50).code(),
               CAT_TICKET_WRITE_BYTES_EXCEEDED);
@@ -369,6 +414,105 @@ TEST_F(CatalogEntitiesTest, AclsInheritanceGroupsAndTickets) {
     store_->reset_ticket_session_state();
     ASSERT_TRUE(store_->delete_ticket("tkt_xyz_123", "rods", true).ok());
     EXPECT_EQ(store_->validate_ticket("tkt_xyz_123", "bob", "10.0.0.5").code(), CAT_TICKET_INVALID);
+}
+
+TEST_F(CatalogEntitiesTest, TicketHardeningLimitsExpiryReadOnlyAndRenamedCollIsolation) {
+    const snowflake_id_t rods_sid = store_->resolve_user("rods", "tempZone");
+
+    collection orig_c;
+    orig_c.name = "/tempZone/home/rods/tkt_orig";
+    orig_c.owner_name = "rods";
+    coll_id_t orig_cid = 0;
+    ASSERT_TRUE(store_->register_collection(orig_c, orig_cid).ok());
+    const snowflake_id_t orig_coll_sid = store_->make_id(EntityType::Collection, orig_cid);
+
+    data_object inside_obj;
+    inside_obj.name = "inside.dat";
+    inside_obj.coll_name = "/tempZone/home/rods/tkt_orig";
+    inside_obj.owner_name = "rods";
+    data_id_t inside_did = 0;
+    ASSERT_TRUE(store_->register_data_object(inside_obj, inside_did).ok());
+    const snowflake_id_t inside_sid = store_->make_id(EntityType::DataObject, inside_did);
+
+    // 1. Write-file limit retry MUST still be rejected (no session-file poisoning on failure!)
+    ASSERT_TRUE(store_->create_ticket(0, "tkt_wfl_1", "write", orig_coll_sid, EntityType::Collection,
+                                      rods_sid, "rods", "/tempZone/home/rods/tkt_orig").ok());
+    ASSERT_TRUE(store_->modify_ticket("tkt_wfl_1", "write-file", "1", "", "rods", false).ok());
+    ASSERT_TRUE(store_->increment_ticket_uses("tkt_wfl_1", 101).ok());
+    EXPECT_EQ(store_->increment_ticket_uses("tkt_wfl_1", 202).code(), CAT_TICKET_WRITE_USES_EXCEEDED);
+    // Retrying the same rejected file ID MUST STILL fail!
+    EXPECT_EQ(store_->increment_ticket_uses("tkt_wfl_1", 202).code(), CAT_TICKET_WRITE_USES_EXCEEDED);
+
+    // 2. Read-only ticket rejects modify_metadata, create_metadata, delete_metadata, "1120", "1200", ""
+    ASSERT_TRUE(store_->create_ticket(0, "tkt_ro_1", "read", orig_coll_sid, EntityType::Collection,
+                                      rods_sid, "rods", "/tempZone/home/rods/tkt_orig").ok());
+    ASSERT_TRUE(store_->check_ticket_access("tkt_ro_1", inside_sid, "read_object", "rods", "127.0.0.1").ok());
+    ASSERT_TRUE(store_->check_ticket_access("tkt_ro_1", inside_sid, "read_metadata", "rods", "127.0.0.1").ok());
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", inside_sid, "modify_metadata", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", inside_sid, "create_metadata", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", inside_sid, "delete_metadata", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", inside_sid, "1120", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", inside_sid, "1200", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", inside_sid, "bogus_level", "rods", "127.0.0.1").code(),
+              CAT_INVALID_ARGUMENT);
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", 0, "read_object", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
+
+    // 3. Expiry parsing (iRODS YYYY-MM-DD.HH:MM:SS + numeric epoch) and fail-closed on unparseable
+    ASSERT_TRUE(store_->modify_ticket("tkt_ro_1", "expire", "2099-01-01.00:00:00", "", "rods", false).ok());
+    ASSERT_TRUE(store_->validate_ticket("tkt_ro_1", "rods", "127.0.0.1").ok());
+
+    EXPECT_EQ(store_->modify_ticket("tkt_ro_1", "expire", "not-a-timestamp", "", "rods", false).code(),
+              CAT_INVALID_ARGUMENT);
+
+    ASSERT_TRUE(store_->modify_ticket("tkt_ro_1", "expire", "2020-01-01.00:00:00", "", "rods", false).ok());
+    EXPECT_EQ(store_->validate_ticket("tkt_ro_1", "rods", "127.0.0.1").code(), CAT_TICKET_EXPIRED);
+
+    // Inject an unparseable expiry directly into the ticket node -> validate_ticket MUST fail closed!
+    {
+        const snowflake_id_t tsid = store_->resolve_id_from_index(EntityType::Ticket, "str", "tkt_ro_1");
+        ASSERT_NE(tsid, 0u);
+        auto tbuf = client().get_node_payload(cluster_id(), tsid);
+        ASSERT_TRUE(tbuf.has_value());
+        tbuf->set_str(0, "ex"_hk, "corrupt_date_xyz");
+        morphekvg::MutationBatch b;
+        b.put_node(tsid, *tbuf);
+        ASSERT_TRUE(client().execute_batch(cluster_id(), b));
+        EXPECT_EQ(store_->validate_ticket("tkt_ro_1", "rods", "127.0.0.1").code(), CAT_TICKET_EXPIRED);
+    }
+
+    // Clear expiry so we can test renamed-collection graph-ancestry isolation
+    ASSERT_TRUE(store_->modify_ticket("tkt_ro_1", "expire", "", "", "rods", false).ok());
+
+    // 4. Renamed-collection ticket isolation via graph ancestry (never trust creation-time `tp` string!)
+    ASSERT_TRUE(store_->rename_collection("/tempZone/home/rods/tkt_orig",
+                                          "/tempZone/home/rods/tkt_moved").ok());
+
+    // Create a brand-new collection at the OLD path `/tempZone/home/rods/tkt_orig` with a spoofed file
+    collection spoof_c;
+    spoof_c.name = "/tempZone/home/rods/tkt_orig";
+    spoof_c.owner_name = "rods";
+    coll_id_t spoof_cid = 0;
+    ASSERT_TRUE(store_->register_collection(spoof_c, spoof_cid).ok());
+
+    data_object spoof_obj;
+    spoof_obj.name = "spoof.dat";
+    spoof_obj.coll_name = "/tempZone/home/rods/tkt_orig";
+    spoof_obj.owner_name = "rods";
+    data_id_t spoof_did = 0;
+    ASSERT_TRUE(store_->register_data_object(spoof_obj, spoof_did).ok());
+    const snowflake_id_t spoof_sid = store_->make_id(EntityType::DataObject, spoof_did);
+
+    // Original file (now at /tempZone/home/rods/tkt_moved/inside.dat) is STILL covered via graph edge
+    ASSERT_TRUE(store_->check_ticket_access("tkt_ro_1", inside_sid, "read_object", "rods", "127.0.0.1").ok());
+    // Spoofed file at the old path MUST be rejected!
+    EXPECT_EQ(store_->check_ticket_access("tkt_ro_1", spoof_sid, "read_object", "rods", "127.0.0.1").code(),
+              CAT_NO_ACCESS_PERMISSION);
 }
 
 TEST_F(CatalogEntitiesTest, TokensQuotasServerLoadGridConfigRulesSpecificQueries) {

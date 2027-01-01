@@ -152,6 +152,7 @@ struct CatalogConfig {
     std::string default_resource = "demoResc";
     std::string default_resource_vault;
     int rpc_timeout_ms = 5000;
+    bool enable_local_cache = false;
     std::vector<FederatedZone> federated_zones;
 };
 

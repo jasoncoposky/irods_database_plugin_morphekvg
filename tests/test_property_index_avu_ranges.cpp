@@ -322,4 +322,168 @@ TEST_F(PropertyIndexAvuRangesTest, ModifyAndDeleteKeepPropertyIndexCleanZeroStal
     }
 }
 
+TEST_F(PropertyIndexAvuRangesTest, SiblingAvuSafetyResourceDeleteAndDmlMetadataSync) {
+    using namespace morphe::literals;
+
+    // 1. Sibling AVU deletion safety: shared (attr, val) and shared (attr, unit)
+    const std::string sib_target = "/tempZone/home/rods/avu_bench/obj_158.dat";
+    avu a1{0, "score", "42.5", "pts", "", ""};
+    avu a2{0, "score", "42.5", "bonus", "", ""}; // shares (attr, val) + numeric 42.5
+    avu a3{0, "score", "99.0", "pts", "", ""};   // shares (attr, unit) = "pts"
+    ASSERT_TRUE(store_->add_avu_metadata("-d", sib_target, a1).ok());
+    ASSERT_TRUE(store_->add_avu_metadata("-d", sib_target, a2).ok());
+    ASSERT_TRUE(store_->add_avu_metadata("-d", sib_target, a3).ok());
+
+    // Delete a1 -> a2 must keep str/num PropertyIndex alive, a3 must keep unit "pts" alive!
+    ASSERT_TRUE(store_->delete_avu_metadata("-d", sib_target, a1).ok());
+    {
+        auto ast_val = b::select({"DATA_NAME"})
+                           .where(b::col("META_DATA_ATTR_NAME") == "score" &&
+                                  b::col("META_DATA_ATTR_VALUE") == "42.5")
+                           .build_dendron();
+        EXPECT_EQ(run_single_col_query(ast_val).size(), 1u);
+
+        auto ast_num = b::select({"DATA_NAME"})
+                           .where(b::col("META_DATA_ATTR_NAME") == "score" &&
+                                  b::col("META_DATA_ATTR_VALUE").between("42.0", "43.0"))
+                           .build_dendron();
+        EXPECT_EQ(run_single_col_query(ast_num).size(), 1u);
+
+        auto ast_unit = b::select({"DATA_NAME"})
+                            .where(b::col("META_DATA_ATTR_NAME") == "score" &&
+                                   b::col("META_DATA_ATTR_UNITS") == "pts")
+                            .build_dendron();
+        EXPECT_EQ(run_single_col_query(ast_unit).size(), 1u);
+    }
+
+    // Delete a2 -> 42.5 must now vanish while "pts" still matches via a3!
+    ASSERT_TRUE(store_->delete_avu_metadata("-d", sib_target, a2).ok());
+    {
+        auto ast_num = b::select({"DATA_NAME"})
+                           .where(b::col("META_DATA_ATTR_NAME") == "score" &&
+                                  b::col("META_DATA_ATTR_VALUE").between("42.0", "43.0"))
+                           .build_dendron();
+        EXPECT_TRUE(run_single_col_query(ast_num).empty());
+
+        auto ast_unit = b::select({"DATA_NAME"})
+                            .where(b::col("META_DATA_ATTR_NAME") == "score" &&
+                                   b::col("META_DATA_ATTR_UNITS") == "pts")
+                            .build_dendron();
+        EXPECT_EQ(run_single_col_query(ast_unit).size(), 1u);
+    }
+
+    // 2. delete_resource cleans up attached AVUs + avu:Resource PropertyIndex
+    resource r;
+    r.name = "tempAvuResc";
+    r.type = "unixfilesystem";
+    resc_id_t rid = 0;
+    ASSERT_TRUE(store_->register_resource(r, rid).ok());
+    snowflake_id_t rsid = 0;
+    ASSERT_TRUE(store_->resolve_resource_name("tempAvuResc", rsid).ok());
+
+    avu ravu{0, "tier", "nvme_hot", "ssd", "", ""};
+    ASSERT_TRUE(store_->add_avu_metadata("-R", "tempAvuResc", ravu).ok());
+
+    morphekvg::PropertyQuery rpq;
+    rpq.attr = "tier";
+    rpq.op = morphekvg::PropertyOp::Eq;
+    rpq.val = "nvme_hot";
+    EXPECT_EQ(client().scan_property_index(
+                  cluster_id(), avu_property_scope(EntityType::Resource), rpq, 100)
+                  .size(),
+              1u);
+
+    ASSERT_TRUE(store_->delete_resource(rsid).ok());
+    EXPECT_TRUE(client().scan_property_index(
+                    cluster_id(), avu_property_scope(EntityType::Resource), rpq, 100)
+                    .empty());
+
+    // 3. Dendron DML UPDATE on Metadata: numeric "100" -> non-numeric "text" clears `vn` & syncs PropertyIndex
+    const std::string dml_target = "/tempZone/home/rods/avu_bench/obj_157.dat";
+    avu mnum{0, "dml_metric", "100", "ms", "", ""};
+    ASSERT_TRUE(store_->add_avu_metadata("-d", dml_target, mnum).ok());
+
+    snowflake_id_t dml_obj_sid = 0;
+    EntityType dml_et = EntityType::Collection;
+    ASSERT_TRUE(store_->resolve_path(dml_target, dml_obj_sid, dml_et).ok());
+
+    // Verify `vn` exists before update
+    auto pre_metas = client().get_neighbors(cluster_id(), dml_obj_sid, "HAS_METADATA");
+    snowflake_id_t metric_meta_sid = 0;
+    for (uint64_t msid : pre_metas) {
+        if (auto mb = client().get_node_payload(cluster_id(), msid)) {
+            if (mb->view().try_get_str(0, "a"_hk).value_or("") == "dml_metric") {
+                metric_meta_sid = msid;
+                EXPECT_TRUE(mb->view().try_get_f64(0, "vn"_hk).has_value());
+            }
+        }
+    }
+    ASSERT_NE(metric_meta_sid, 0u);
+
+    auto upd_meta_ast = b::update("R_META_MAIN")
+                            .set("META_DATA_ATTR_VALUE", "text")
+                            .where(b::col("META_DATA_ATTR_NAME") == "dml_metric" &&
+                                   b::col("META_DATA_ATTR_VALUE") == "100")
+                            .build_dendron();
+    morphe::Buffer dml_out;
+    ASSERT_TRUE(store_->execute_dendron_dml(upd_meta_ast, dml_out).ok());
+    EXPECT_EQ(dml_out.view().try_get_i64(0, "affected_rows"_hk).value_or(0), 1);
+
+    // Verify stale `vn` field is GONE and `v == "text"`
+    {
+        auto mb = client().get_node_payload(cluster_id(), metric_meta_sid);
+        ASSERT_TRUE(mb.has_value());
+        EXPECT_EQ(mb->view().try_get_str(0, "v"_hk).value_or(""), "text");
+        EXPECT_FALSE(mb->view().try_get_f64(0, "vn"_hk).has_value())
+            << "Stale numeric mirror `vn` must be dropped when value changes to non-numeric";
+    }
+    // Verify PropertyIndex updated atomically (old numeric 90..110 & "100" gone, new "text" hits)
+    {
+        morphekvg::PropertyQuery pq_num;
+        pq_num.attr = "dml_metric";
+        pq_num.op = morphekvg::PropertyOp::Between;
+        pq_num.num_min = 90.0;
+        pq_num.num_max = 110.0;
+        EXPECT_TRUE(client().scan_property_index(
+                        cluster_id(), avu_property_scope(EntityType::DataObject), pq_num, 100)
+                        .empty());
+
+        auto ast_new = b::select({"DATA_NAME"})
+                           .where(b::col("META_DATA_ATTR_NAME") == "dml_metric" &&
+                                  b::col("META_DATA_ATTR_VALUE") == "text")
+                           .build_dendron();
+        auto names = run_single_col_query(ast_new);
+        ASSERT_EQ(names.size(), 1u);
+        EXPECT_TRUE(names.count("obj_157.dat") == 1u);
+    }
+
+    // 4. Dendron DML REMOVE on Metadata is sibling-safe!
+    avu ds1{0, "dml_sib", "shared_v", "u1", "", ""};
+    avu ds2{0, "dml_sib", "shared_v", "u2", "", ""};
+    ASSERT_TRUE(store_->add_avu_metadata("-d", dml_target, ds1).ok());
+    ASSERT_TRUE(store_->add_avu_metadata("-d", dml_target, ds2).ok());
+
+    auto del_meta_ast = b::remove_from("R_META_MAIN")
+                            .where(b::col("META_DATA_ATTR_NAME") == "dml_sib" &&
+                                   b::col("META_DATA_ATTR_UNITS") == "u1")
+                            .build_dendron();
+    ASSERT_TRUE(store_->execute_dendron_dml(del_meta_ast, dml_out).ok());
+    EXPECT_EQ(dml_out.view().try_get_i64(0, "affected_rows"_hk).value_or(0), 1);
+
+    // u1 unit must be gone, while shared_v and u2 MUST still match!
+    {
+        auto ast_u1 = b::select({"DATA_NAME"})
+                          .where(b::col("META_DATA_ATTR_NAME") == "dml_sib" &&
+                                 b::col("META_DATA_ATTR_UNITS") == "u1")
+                          .build_dendron();
+        EXPECT_TRUE(run_single_col_query(ast_u1).empty());
+
+        auto ast_sv = b::select({"DATA_NAME"})
+                          .where(b::col("META_DATA_ATTR_NAME") == "dml_sib" &&
+                                 b::col("META_DATA_ATTR_VALUE") == "shared_v")
+                          .build_dendron();
+        EXPECT_EQ(run_single_col_query(ast_sv).size(), 1u);
+    }
+}
+
 } // namespace

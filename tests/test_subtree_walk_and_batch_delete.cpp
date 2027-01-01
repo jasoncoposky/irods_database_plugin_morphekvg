@@ -259,4 +259,43 @@ TEST_F(SubtreeWalkAndBatchDeleteTest, BatchedSubtreeDeleteIrmRfHasLowRpcsAndZero
     EXPECT_EQ(sib_type, EntityType::DataObject);
 }
 
+TEST_F(SubtreeWalkAndBatchDeleteTest, BatchedDeleteOfHomePreservesHome2AndCleansLogicalQuota) {
+    // Attach logical quotas to both `/tempZone/home` and `/tempZone/home2`
+    ASSERT_TRUE(store_->set_logical_quota("/tempZone/home", 500000).ok());
+    ASSERT_TRUE(store_->set_logical_quota("/tempZone/home2", 100000).ok());
+
+    size_t del_objs = 0;
+    size_t del_colls = 0;
+    ASSERT_TRUE(store_->delete_collection_subtree_batched("/tempZone/home", &del_objs, &del_colls).ok());
+    EXPECT_EQ(del_objs, 200u);
+    // home + rods + public + 25 tree colls = 28 collections deleted
+    EXPECT_EQ(del_colls, 28u);
+
+    // `/tempZone/home` and its logical quota MUST be gone
+    snowflake_id_t sid = 0;
+    EntityType et = EntityType::DataObject;
+    EXPECT_FALSE(store_->resolve_path("/tempZone/home", sid, et).ok());
+    int64_t usage = 0, limit = 0;
+    EXPECT_EQ(store_->check_logical_quota("/tempZone/home", usage, limit).code(), CAT_NO_ROWS_FOUND);
+
+    // Sibling `/tempZone/home2`, its file, its AVU PropertyIndex, and its logical quota MUST be intact!
+    ASSERT_TRUE(store_->resolve_path("/tempZone/home2", sid, et).ok());
+    EXPECT_EQ(et, EntityType::Collection);
+    ASSERT_TRUE(store_->resolve_path("/tempZone/home2/keep_me.dat", sid, et).ok());
+    EXPECT_EQ(et, EntityType::DataObject);
+
+    ASSERT_TRUE(store_->check_logical_quota("/tempZone/home2", usage, limit).ok());
+    EXPECT_EQ(limit, 100000);
+    EXPECT_EQ(usage, 777);
+
+    morphekvg::PropertyQuery pq;
+    pq.attr = "subtree_tag";
+    pq.op = morphekvg::PropertyOp::Eq;
+    pq.val = "999";
+    EXPECT_EQ(client().scan_property_index(
+                  cluster_id(), avu_property_scope(EntityType::DataObject), pq, 100)
+                  .size(),
+              1u);
+}
+
 } // namespace

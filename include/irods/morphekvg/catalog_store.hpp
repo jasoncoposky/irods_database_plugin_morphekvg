@@ -54,7 +54,7 @@ public:
     [[nodiscard]] snowflake_id_t resolve_target_entity_sid(std::string_view type,
                                                            std::string_view target_id_or_name);
     [[nodiscard]] snowflake_id_t get_zone_id(std::string_view zname = "");
-    [[nodiscard]] const std::string& get_local_zone_name() const noexcept;
+    [[nodiscard]] std::string get_local_zone_name() const;
     [[nodiscard]] uint16_t get_cluster_id() const noexcept;
     [[nodiscard]] morphekvg::RemoteClient* get_client() const noexcept;
 

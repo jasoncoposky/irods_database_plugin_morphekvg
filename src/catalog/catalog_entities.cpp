@@ -1,7 +1,12 @@
 #include "catalog_internal.hpp"
 
-#include <random>
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
 #include <set>
+#include <stdexcept>
+#include <sys/random.h>
+#include <unistd.h>
 
 namespace irods::morphekvg_catalog {
 
@@ -11,21 +16,149 @@ namespace {
 
 std::string generate_random_hex_token(size_t bytes = 16) {
     static constexpr char kHex[] = "0123456789abcdef";
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<uint64_t> dist;
-    std::string out;
-    out.reserve(bytes * 2);
-    for (size_t i = 0; i < bytes; i += 8) {
-        uint64_t v = dist(gen);
-        const size_t chunk = std::min<size_t>(8, bytes - i);
-        for (size_t j = 0; j < chunk; ++j) {
-            const uint8_t b = static_cast<uint8_t>((v >> (j * 8)) & 0xFFu);
-            out.push_back(kHex[(b >> 4) & 0xFu]);
-            out.push_back(kHex[b & 0xFu]);
+    std::vector<uint8_t> raw(bytes, 0);
+
+    size_t filled = 0;
+    bool use_urandom_fallback = false;
+    while (filled < bytes) {
+        const ssize_t n = ::getrandom(raw.data() + filled, bytes - filled, 0);
+        if (n > 0) {
+            filled += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            use_urandom_fallback = true;
+            break;
         }
     }
+
+    if (use_urandom_fallback) {
+        const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("CSPRNG failure: getrandom and /dev/urandom both unavailable");
+        }
+        while (filled < bytes) {
+            const ssize_t n = ::read(fd, raw.data() + filled, bytes - filled);
+            if (n > 0) {
+                filled += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                ::close(fd);
+                throw std::runtime_error("CSPRNG failure: short read from /dev/urandom");
+            }
+        }
+        ::close(fd);
+    }
+
+    std::string out;
+    out.reserve(bytes * 2);
+    for (uint8_t b : raw) {
+        out.push_back(kHex[(b >> 4) & 0xFu]);
+        out.push_back(kHex[b & 0xFu]);
+    }
     return out;
+}
+
+bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
+    const size_t max_len = std::max(a.size(), b.size());
+    volatile unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+    for (size_t i = 0; i < max_len; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(ca ^ cb));
+    }
+    return diff == 0u;
+}
+
+std::string strip_child_from_list(std::string_view cur_ch, std::string_view child_name) {
+    std::string rebuilt;
+    size_t pos = 0;
+    while (pos <= cur_ch.size()) {
+        const size_t semi = cur_ch.find(';', pos);
+        const std::string_view tok =
+            (semi == std::string_view::npos) ? cur_ch.substr(pos)
+                                             : cur_ch.substr(pos, semi - pos);
+        const size_t brace = tok.find('{');
+        const std::string_view tok_name = (brace == std::string_view::npos) ? tok : tok.substr(0, brace);
+        if (!tok.empty() && tok_name != child_name) {
+            if (!rebuilt.empty()) rebuilt.push_back(';');
+            rebuilt.append(tok);
+        }
+        if (semi == std::string_view::npos) break;
+        pos = semi + 1;
+    }
+    return rebuilt;
+}
+
+bool has_child_in_list(std::string_view cur_ch, std::string_view child_name) {
+    size_t pos = 0;
+    while (pos <= cur_ch.size()) {
+        const size_t semi = cur_ch.find(';', pos);
+        const std::string_view tok =
+            (semi == std::string_view::npos) ? cur_ch.substr(pos)
+                                             : cur_ch.substr(pos, semi - pos);
+        const size_t brace = tok.find('{');
+        const std::string_view tok_name = (brace == std::string_view::npos) ? tok : tok.substr(0, brace);
+        if (!tok.empty() && tok_name == child_name) {
+            return true;
+        }
+        if (semi == std::string_view::npos) break;
+        pos = semi + 1;
+    }
+    return false;
+}
+
+irods::error stage_delete_attached_meta_and_access(CatalogImpl& impl,
+                                                   morphekvg::MutationBatch& batch,
+                                                   snowflake_id_t owner_sid,
+                                                   EntityType owner_et,
+                                                   const std::vector<uint64_t>& meta_sids,
+                                                   const std::vector<uint64_t>& acc_sids) {
+    if (meta_sids.empty() && acc_sids.empty()) {
+        return SUCCESS();
+    }
+    std::vector<morphekvg::GraphReadOp> ops;
+    ops.reserve(meta_sids.size() + acc_sids.size());
+    for (uint64_t msid : meta_sids) {
+        ops.push_back({morphekvg::GraphReadKind::NodePayload, msid, "", -999999.0, 1});
+    }
+    for (uint64_t asid : acc_sids) {
+        ops.push_back({morphekvg::GraphReadKind::OutNeighbors, asid, "GRANTED_TO", -999999.0, 16});
+    }
+    auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read attached AVUs/ACLs via MultiRead");
+    }
+    const auto& res = *res_opt;
+
+    const std::string scope = avu_property_scope(owner_et);
+    size_t idx = 0;
+    for (uint64_t msid : meta_sids) {
+        batch.del_edge(owner_sid, "HAS_METADATA", 1.0, msid);
+        batch.del_node(msid);
+        batch.del_raw(index_key_type_entry(EntityType::Metadata, msid));
+        if (res[idx].found && !res[idx].bytes.empty()) {
+            if (auto mb = detail::make_validated_buffer(res[idx].bytes)) {
+                const avu a = deserialize_avu(mb->view());
+                if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
+                batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
+                detail::append_avu_pidx_dels(batch, scope, a.attribute, a.value, a.units, owner_sid);
+            }
+        }
+        ++idx;
+    }
+
+    for (uint64_t asid : acc_sids) {
+        batch.del_edge(owner_sid, "HAS_ACCESS", 1.0, asid);
+        for (uint64_t usid : res[idx].neighbors) {
+            batch.del_edge(asid, "GRANTED_TO", 1.0, usid);
+        }
+        batch.del_node(asid);
+        batch.del_raw(index_key_type_entry(EntityType::Access, asid));
+        ++idx;
+    }
+    return SUCCESS();
 }
 
 void set_or_update_str_field(morphe::Buffer& buf, std::string_view key, std::string_view val) {
@@ -208,7 +341,30 @@ irods::error CatalogStore::delete_zone(std::string_view name) {
     auto buf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
     zone z = buf_opt ? deserialize_zone(buf_opt->view()) : zone{};
 
+    std::vector<morphekvg::GraphReadOp> ops = {
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_USER", -999999.0, 10000},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_RESC", -999999.0, 10000},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_RULE", -999999.0, 10000},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ROOT_COLL", -999999.0, 1000},
+    };
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read zone incident edges via MultiRead");
+    }
+    const auto& res = *res_opt;
+
     morphekvg::MutationBatch batch;
+    auto cerr = stage_delete_attached_meta_and_access(
+        *impl_, batch, sid, EntityType::Zone, res[0].neighbors, res[1].neighbors);
+    if (!cerr.ok()) return cerr;
+
+    for (uint64_t usid : res[2].neighbors) batch.del_edge(sid, "HAS_USER", 1.0, usid);
+    for (uint64_t rsid : res[3].neighbors) batch.del_edge(sid, "HAS_RESC", 1.0, rsid);
+    for (uint64_t rlsid : res[4].neighbors) batch.del_edge(sid, "HAS_RULE", 1.0, rlsid);
+    for (uint64_t csid : res[5].neighbors) batch.del_edge(sid, "HAS_ROOT_COLL", 1.0, csid);
+
     batch.del_node(sid);
     if (z.id != 0) {
         batch.del_raw(index_key_id(EntityType::Zone, z.id));
@@ -225,6 +381,9 @@ irods::error CatalogStore::rename_local_zone(std::string_view old_name, std::str
     if (old_name.empty() || new_name.empty()) {
         return ERROR(CAT_INVALID_ARGUMENT, "Zone names cannot be empty");
     }
+    if (old_name == new_name) {
+        return SUCCESS();
+    }
     auto err = modify_zone(old_name, "name", new_name);
     if (!err.ok()) return err;
 
@@ -235,8 +394,58 @@ irods::error CatalogStore::rename_local_zone(std::string_view old_name, std::str
         if (!rerr.ok()) return rerr;
     }
 
-    if (impl_->cfg.local_zone_name == old_name) {
-        impl_->cfg.local_zone_name.assign(new_name);
+    // Update `z` + `idx:User:n:<name>#<new_zone>` (and Group index) on all local users/groups
+    auto user_entries = impl_->rpc_get_prefix_entries(impl_->local_cluster(),
+                                                      index_key_type_prefix(EntityType::User));
+    if (!user_entries.empty()) {
+        std::vector<snowflake_id_t> usids;
+        std::vector<morphekvg::GraphReadOp> uops;
+        usids.reserve(user_entries.size());
+        uops.reserve(user_entries.size());
+        for (const auto& [_, v] : user_entries) {
+            if (auto sid = detail::parse_sid_value(v); sid && *sid != 0) {
+                usids.push_back(*sid);
+                uops.push_back({morphekvg::GraphReadKind::NodePayload, *sid, "", -999999.0, 1});
+            }
+        }
+        auto ures_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), uops);
+        if (!ures_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read users during zone rename");
+        }
+        const auto& ures = *ures_opt;
+        const std::string now = detail::now_epoch_string();
+        morphekvg::MutationBatch batch;
+
+        for (size_t i = 0; i < usids.size(); ++i) {
+            if (!ures[i].found || ures[i].bytes.empty()) continue;
+            auto ub_opt = detail::make_validated_buffer(ures[i].bytes);
+            if (!ub_opt) continue;
+            morphe::Buffer ub = std::move(*ub_opt);
+            const user u = deserialize_user(ub.view());
+            if (u.zone != old_name || u.name.empty()) continue;
+
+            ub.set_str(0, "z"_hk, new_name);
+            ub.set_str(0, "mt"_hk, now);
+
+            const std::string uhex = format_hex64(usids[i]);
+            batch.put_node(usids[i], ub);
+            batch.del_raw(index_key_name(EntityType::User, u.name + "#" + std::string(old_name)));
+            batch.put_raw(index_key_name(EntityType::User, u.name + "#" + std::string(new_name)), uhex);
+            if (u.type == "rodsgroup") {
+                batch.del_raw(index_key_name(EntityType::Group, u.name + "#" + std::string(old_name)));
+                batch.put_raw(index_key_name(EntityType::Group, u.name + "#" + std::string(new_name)), uhex);
+            }
+            if (!impl_->flush_if_chunk_full(batch)) {
+                return ERROR(SYS_LIBRARY_ERROR, "Failed flushing user zone update batch");
+            }
+        }
+        if (!impl_->commit_batch(batch)) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed committing user zone updates");
+        }
+    }
+
+    if (impl_->local_zone() == old_name) {
+        impl_->set_local_zone(new_name);
     }
     return SUCCESS();
 }
@@ -250,8 +459,9 @@ irods::error CatalogStore::register_user(const user& usr_in, user_id_t& out_id) 
         return ERROR(CAT_INVALID_ARGUMENT, "User name cannot be empty");
     }
     user u = usr_in;
+    const std::string local_zone = impl_->local_zone();
     if (u.zone.empty()) {
-        u.zone = impl_->cfg.local_zone_name;
+        u.zone = local_zone;
     }
     if (u.type.empty()) {
         u.type = "rodsuser";
@@ -276,7 +486,7 @@ irods::error CatalogStore::register_user(const user& usr_in, user_id_t& out_id) 
     const snowflake_id_t sid = make_id(primary_type, u.id);
     const std::string hex = format_hex64(sid);
     const std::string qualified = u.name + "#" + u.zone;
-    const bool is_local = (u.zone == impl_->cfg.local_zone_name);
+    const bool is_local = (u.zone == local_zone);
 
     const morphe::Buffer payload = serialize_user(u);
     const snowflake_id_t zone_sid = get_zone_id(u.zone);
@@ -312,12 +522,13 @@ snowflake_id_t CatalogStore::resolve_user(std::string_view user_name, std::strin
     if (user_name.empty()) {
         return 0;
     }
-    const auto [uname, zname] = split_user_and_zone(user_name, zone, impl_->cfg.local_zone_name);
+    const std::string local_zone = impl_->local_zone();
+    const auto [uname, zname] = split_user_and_zone(user_name, zone, local_zone);
     const std::string qualified = uname + "#" + zname;
     if (const snowflake_id_t sid = resolve_id_from_index(EntityType::User, "n", qualified); sid != 0) {
         return sid;
     }
-    if (zname == impl_->cfg.local_zone_name) {
+    if (zname == local_zone) {
         if (const snowflake_id_t sid = resolve_id_from_index(EntityType::User, "n", uname); sid != 0) {
             return sid;
         }
@@ -325,7 +536,7 @@ snowflake_id_t CatalogStore::resolve_user(std::string_view user_name, std::strin
     if (const snowflake_id_t gsid = resolve_id_from_index(EntityType::Group, "n", qualified); gsid != 0) {
         return gsid;
     }
-    if (zname == impl_->cfg.local_zone_name) {
+    if (zname == local_zone) {
         return resolve_id_from_index(EntityType::Group, "n", uname);
     }
     return 0;
@@ -360,11 +571,66 @@ irods::error CatalogStore::modify_user(std::string_view user_name,
         return ERROR(CAT_INVALID_USER, "User payload missing");
     }
     morphe::Buffer buf = std::move(*buf_opt);
+    const user old_u = deserialize_user(buf.view());
     const std::string key = map_prop_key("User", prop);
+    if (key == "id" || key == "n") {
+        return ERROR(CAT_INVALID_ARGUMENT, "Modifying user ID or name is not permitted");
+    }
+
+    const std::string local_zone = impl_->local_zone();
+    const std::string hex = format_hex64(sid);
+    morphekvg::MutationBatch batch;
+
+    if (key == "z") {
+        if (value.empty()) {
+            return ERROR(CAT_INVALID_ARGUMENT, "User zone cannot be empty");
+        }
+        if (value != old_u.zone) {
+            if (resolve_user(old_u.name, value) != 0) {
+                return ERROR(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
+                             "User already exists in target zone: " + old_u.name + "#" + std::string(value));
+            }
+            const bool is_grp = (old_u.type == "rodsgroup");
+            const std::string old_qual = old_u.name + "#" + old_u.zone;
+            const std::string new_qual = old_u.name + "#" + std::string(value);
+            batch.del_raw(index_key_name(EntityType::User, old_qual));
+            if (old_u.zone == local_zone) batch.del_raw(index_key_name(EntityType::User, old_u.name));
+            batch.put_raw(index_key_name(EntityType::User, new_qual), hex);
+            if (value == local_zone) batch.put_raw(index_key_name(EntityType::User, old_u.name), hex);
+            if (is_grp) {
+                batch.del_raw(index_key_name(EntityType::Group, old_qual));
+                if (old_u.zone == local_zone) batch.del_raw(index_key_name(EntityType::Group, old_u.name));
+                batch.put_raw(index_key_name(EntityType::Group, new_qual), hex);
+                if (value == local_zone) batch.put_raw(index_key_name(EntityType::Group, old_u.name), hex);
+            }
+            const auto old_zones = impl_->rpc_get_in_neighbors(impl_->local_cluster(), sid, "HAS_USER");
+            for (uint64_t oz : old_zones) batch.del_edge(oz, "HAS_USER", 1.0, sid);
+            if (const snowflake_id_t nz = get_zone_id(value); nz != 0) {
+                batch.add_edge(nz, "HAS_USER", 1.0, sid);
+            }
+        }
+    } else if (key == "t") {
+        const bool was_grp = (old_u.type == "rodsgroup");
+        const bool now_grp = (value == "rodsgroup");
+        if (was_grp != now_grp) {
+            const std::string qual = old_u.name + "#" + old_u.zone;
+            if (now_grp) {
+                if (old_u.id != 0) batch.put_raw(index_key_id(EntityType::Group, old_u.id), hex);
+                batch.put_raw(index_key_name(EntityType::Group, qual), hex);
+                if (old_u.zone == local_zone) batch.put_raw(index_key_name(EntityType::Group, old_u.name), hex);
+                batch.put_raw(index_key_type_entry(EntityType::Group, sid), hex);
+            } else {
+                if (old_u.id != 0) batch.del_raw(index_key_id(EntityType::Group, old_u.id));
+                batch.del_raw(index_key_name(EntityType::Group, qual));
+                if (old_u.zone == local_zone) batch.del_raw(index_key_name(EntityType::Group, old_u.name));
+                batch.del_raw(index_key_type_entry(EntityType::Group, sid));
+            }
+        }
+    }
+
     set_or_update_str_field(buf, key, value);
     buf.set_str(0, "mt"_hk, detail::now_epoch_string());
 
-    morphekvg::MutationBatch batch;
     batch.put_node(sid, buf);
     if (!impl_->commit_batch(batch)) {
         return ERROR(SYS_LIBRARY_ERROR, "Failed to modify user");
@@ -398,36 +664,17 @@ irods::error CatalogStore::delete_user(std::string_view user_name, std::string_v
     for (uint64_t zsid : zones) batch.del_edge(zsid, "HAS_USER", 1.0, sid);
 
     if (!meta_sids.empty()) {
-        std::vector<morphekvg::GraphReadOp> mops;
-        mops.reserve(meta_sids.size());
-        for (uint64_t msid : meta_sids) {
-            morphekvg::GraphReadOp op;
-            op.kind = morphekvg::GraphReadKind::NodePayload;
-            op.node_id = msid;
-            mops.push_back(std::move(op));
-        }
-        auto mres = impl_->rpc_execute_multi_read(impl_->local_cluster(), mops);
-        const std::string scope = avu_property_scope(EntityType::User);
-        for (size_t i = 0; i < meta_sids.size(); ++i) {
-            const uint64_t msid = meta_sids[i];
-            batch.del_edge(sid, "HAS_METADATA", 1.0, msid);
-            batch.del_node(msid);
-            batch.del_raw(index_key_type_entry(EntityType::Metadata, msid));
-            if (i < mres.size() && mres[i].found && !mres[i].bytes.empty()) {
-                morphe::Buffer mb(reinterpret_cast<const uint8_t*>(mres[i].bytes.data()), mres[i].bytes.size());
-                const avu a = deserialize_avu(mb.view());
-                if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
-                batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
-                detail::append_avu_pidx_dels(batch, scope, a.attribute, a.value, a.units, sid);
-            }
-        }
+        auto merr = stage_delete_attached_meta_and_access(
+            *impl_, batch, sid, EntityType::User, meta_sids, {});
+        if (!merr.ok()) return merr;
     }
 
+    const std::string local_zone = impl_->local_zone();
     batch.del_node(sid);
     if (u.id != 0) batch.del_raw(index_key_id(EntityType::User, u.id));
     if (!u.name.empty()) {
         batch.del_raw(index_key_name(EntityType::User, qualified));
-        if (u.zone == impl_->cfg.local_zone_name) {
+        if (u.zone == local_zone) {
             batch.del_raw(index_key_name(EntityType::User, u.name));
         }
     }
@@ -436,7 +683,7 @@ irods::error CatalogStore::delete_user(std::string_view user_name, std::string_v
         if (u.id != 0) batch.del_raw(index_key_id(EntityType::Group, u.id));
         if (!u.name.empty()) {
             batch.del_raw(index_key_name(EntityType::Group, qualified));
-            if (u.zone == impl_->cfg.local_zone_name) {
+            if (u.zone == local_zone) {
                 batch.del_raw(index_key_name(EntityType::Group, u.name));
             }
         }
@@ -467,7 +714,7 @@ irods::error CatalogStore::check_auth(std::string_view user_name,
         return ERROR(CAT_INVALID_USER, "User payload missing");
     }
     const user u = deserialize_user(buf_opt->view());
-    const bool is_local = (u.zone.empty() || u.zone == impl_->cfg.local_zone_name);
+    const bool is_local = (u.zone.empty() || u.zone == impl_->local_zone());
     const bool is_admin = (u.type == "rodsadmin");
     if (is_local) {
         out_priv = is_admin ? LOCAL_PRIV_USER_AUTH : LOCAL_USER_AUTH;
@@ -489,14 +736,17 @@ irods::error CatalogStore::get_user_password_and_priv(std::string_view user_name
     const snowflake_id_t sid = resolve_user(user_name, zone);
     const std::string hex = format_hex64(sid);
     auto raw = impl_->rpc_get_raw_key(impl_->local_cluster(), "auth:pw:" + hex);
-    if (!raw || raw->size() < morphe::config::node_size) {
+    if (!raw) {
         return SUCCESS();
     }
-    morphe::Buffer pb(reinterpret_cast<const uint8_t*>(raw->data()), raw->size());
-    if (auto exp = pb.view().try_get_i64(0, "exp"_hk); exp && *exp > 0 && detail::now_epoch_i64() > *exp) {
+    auto pb = detail::make_validated_buffer(*raw);
+    if (!pb) {
+        return ERROR(SYS_LIBRARY_ERROR, "Corrupt password record");
+    }
+    if (auto exp = pb->view().try_get_i64(0, "exp"_hk); exp && *exp > 0 && detail::now_epoch_i64() > *exp) {
         return ERROR(CAT_PASSWORD_EXPIRED, "Password has expired");
     }
-    if (auto pw = pb.view().try_get_str(0, "pw"_hk)) {
+    if (auto pw = pb->view().try_get_str(0, "pw"_hk)) {
         out_pw.assign(*pw);
     }
     return SUCCESS();
@@ -514,33 +764,33 @@ irods::error CatalogStore::check_auth_credentials(std::string_view user_name,
     const std::string hex = format_hex64(sid);
     const int64_t now = detail::now_epoch_i64();
 
-    // Check primary password
-    if (auto raw = impl_->rpc_get_raw_key(impl_->local_cluster(), "auth:pw:" + hex);
-        raw && raw->size() >= morphe::config::node_size) {
-        morphe::Buffer pb(reinterpret_cast<const uint8_t*>(raw->data()), raw->size());
-        const auto exp = pb.view().try_get_i64(0, "exp"_hk).value_or(0);
-        const auto pw = pb.view().try_get_str(0, "pw"_hk);
-        if (pw && *pw == password) {
-            if (exp > 0 && now > exp) {
-                return ERROR(CAT_PASSWORD_EXPIRED, "Password expired");
+    // Check primary password (constant-time comparison)
+    if (auto raw = impl_->rpc_get_raw_key(impl_->local_cluster(), "auth:pw:" + hex)) {
+        if (auto pb = detail::make_validated_buffer(*raw)) {
+            const auto exp = pb->view().try_get_i64(0, "exp"_hk).value_or(0);
+            const auto pw = pb->view().try_get_str(0, "pw"_hk);
+            if (pw && constant_time_equals(*pw, password)) {
+                if (exp > 0 && now > exp) {
+                    return ERROR(CAT_PASSWORD_EXPIRED, "Password expired");
+                }
+                out_correct = true;
+                return SUCCESS();
             }
-            out_correct = true;
-            return SUCCESS();
         }
     }
 
-    // Check temporary / limited password
-    if (auto raw = impl_->rpc_get_raw_key(impl_->local_cluster(), "auth:tpw:" + hex);
-        raw && raw->size() >= morphe::config::node_size) {
-        morphe::Buffer pb(reinterpret_cast<const uint8_t*>(raw->data()), raw->size());
-        const auto exp = pb.view().try_get_i64(0, "exp"_hk).value_or(0);
-        const auto pw = pb.view().try_get_str(0, "pw"_hk);
-        if (pw && *pw == password) {
-            if (exp > 0 && now > exp) {
-                return ERROR(CAT_PASSWORD_EXPIRED, "Temporary password expired");
+    // Check temporary / limited password (constant-time comparison)
+    if (auto raw = impl_->rpc_get_raw_key(impl_->local_cluster(), "auth:tpw:" + hex)) {
+        if (auto pb = detail::make_validated_buffer(*raw)) {
+            const auto exp = pb->view().try_get_i64(0, "exp"_hk).value_or(0);
+            const auto pw = pb->view().try_get_str(0, "pw"_hk);
+            if (pw && constant_time_equals(*pw, password)) {
+                if (exp > 0 && now > exp) {
+                    return ERROR(CAT_PASSWORD_EXPIRED, "Temporary password expired");
+                }
+                out_correct = true;
+                return SUCCESS();
             }
-            out_correct = true;
-            return SUCCESS();
         }
     }
 
@@ -557,6 +807,9 @@ irods::error CatalogStore::make_limited_password(std::string_view user_name,
                                                  std::string_view zone,
                                                  int ttl_seconds,
                                                  std::string& out_temp_pw) {
+    if (ttl_seconds < 0) {
+        return ERROR(CAT_INVALID_ARGUMENT, "Password TTL cannot be negative");
+    }
     const snowflake_id_t sid = resolve_user(user_name, zone);
     if (sid == 0) {
         return ERROR(CAT_INVALID_USER, "User not found: " + std::string(user_name));
@@ -581,6 +834,9 @@ irods::error CatalogStore::update_pam_password(std::string_view user_name,
                                                std::string_view zone,
                                                std::string_view new_pw,
                                                int ttl_seconds) {
+    if (ttl_seconds < 0) {
+        return ERROR(CAT_INVALID_ARGUMENT, "PAM password TTL cannot be negative");
+    }
     const snowflake_id_t sid = resolve_user(user_name, zone);
     if (sid == 0) {
         return ERROR(CAT_INVALID_USER, "User not found: " + std::string(user_name));
@@ -660,6 +916,9 @@ irods::error CatalogStore::make_session_token(std::string_view user_name,
     if (token.empty()) {
         return ERROR(CAT_INVALID_ARGUMENT, "Session token cannot be empty");
     }
+    if (ttl_seconds < 0) {
+        return ERROR(CAT_INVALID_ARGUMENT, "Session token TTL cannot be negative");
+    }
     const snowflake_id_t sid = resolve_user(user_name, zone);
     if (sid == 0) {
         return ERROR(CAT_INVALID_USER, "User not found: " + std::string(user_name));
@@ -690,11 +949,14 @@ irods::error CatalogStore::check_session_token(std::string_view user_name,
     }
     auto raw = impl_->rpc_get_raw_key(
         impl_->local_cluster(), "auth:sess:" + format_hex64(sid) + ":" + std::string(token));
-    if (!raw || raw->size() < morphe::config::node_size) {
+    if (!raw) {
         return SUCCESS();
     }
-    morphe::Buffer buf(reinterpret_cast<const uint8_t*>(raw->data()), raw->size());
-    const int64_t exp = buf.view().try_get_i64(0, "exp"_hk).value_or(0);
+    auto buf = detail::make_validated_buffer(*raw);
+    if (!buf) {
+        return SUCCESS();
+    }
+    const int64_t exp = buf->view().try_get_i64(0, "exp"_hk).value_or(0);
     if (exp > 0 && detail::now_epoch_i64() > exp) {
         return SUCCESS();
     }
@@ -749,7 +1011,7 @@ irods::error CatalogStore::register_resource(const resource& resc_in, resc_id_t&
     const snowflake_id_t sid = make_id(EntityType::Resource, r.id);
     const std::string hex = format_hex64(sid);
     morphe::Buffer payload = serialize_resource(r);
-    payload.set_str(0, "z"_hk, impl_->cfg.local_zone_name);
+    payload.set_str(0, "z"_hk, impl_->local_zone());
     payload.set_str(0, "p"_hk, "");
     payload.set_str(0, "pc"_hk, "");
     payload.set_str(0, "ch"_hk, "");
@@ -838,22 +1100,79 @@ irods::error CatalogStore::delete_resource(snowflake_id_t sid) {
         return ERROR(CAT_INVALID_RESOURCE, "Resource not found");
     }
     const resource r = deserialize_resource(buf_opt->view());
-    const auto parents = impl_->rpc_get_neighbors(impl_->local_cluster(), sid, "CHILD_OF");
-    const auto children = impl_->rpc_get_neighbors(impl_->local_cluster(), sid, "PARENT_OF");
-    const auto zones = impl_->rpc_get_in_neighbors(impl_->local_cluster(), sid, "HAS_RESC");
 
+    std::vector<morphekvg::GraphReadOp> ops = {
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "CHILD_OF", -999999.0, 16},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "PARENT_OF", -999999.0, 1000},
+        {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_RESC", -999999.0, 16},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+        {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000},
+    };
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read resource edges via MultiRead");
+    }
+    const auto& res = *res_opt;
+    const auto& parents = res[0].neighbors;
+    const auto& children = res[1].neighbors;
+    const auto& zones = res[2].neighbors;
+
+    // Fetch parent and child payloads so we update their `ch` / `p` / `pc` fields cleanly
+    std::vector<morphekvg::GraphReadOp> pc_ops;
+    pc_ops.reserve(parents.size() + children.size());
+    for (uint64_t p : parents) {
+        pc_ops.push_back({morphekvg::GraphReadKind::NodePayload, p, "", -999999.0, 1});
+    }
+    for (uint64_t c : children) {
+        pc_ops.push_back({morphekvg::GraphReadKind::NodePayload, c, "", -999999.0, 1});
+    }
+    std::vector<morphekvg::GraphReadResult> pc_res;
+    if (!pc_ops.empty()) {
+        auto pc_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), pc_ops);
+        if (!pc_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read parent/child resources via MultiRead");
+        }
+        pc_res = std::move(*pc_opt);
+    }
+
+    const std::string now = detail::now_epoch_string();
     morphekvg::MutationBatch batch;
+
+    size_t pc_idx = 0;
     for (uint64_t p : parents) {
         batch.del_edge(sid, "CHILD_OF", 1.0, p);
         batch.del_edge(p, "PARENT_OF", 1.0, sid);
+        if (pc_res[pc_idx].found && !pc_res[pc_idx].bytes.empty()) {
+            if (auto pb = detail::make_validated_buffer(pc_res[pc_idx].bytes)) {
+                const std::string cur_ch(pb->view().try_get_str(0, "ch"_hk).value_or(""));
+                pb->set_str(0, "ch"_hk, strip_child_from_list(cur_ch, r.name));
+                pb->set_str(0, "mt"_hk, now);
+                batch.put_node(p, *pb);
+            }
+        }
+        ++pc_idx;
     }
     for (uint64_t c : children) {
         batch.del_edge(sid, "PARENT_OF", 1.0, c);
         batch.del_edge(c, "CHILD_OF", 1.0, sid);
+        if (pc_res[pc_idx].found && !pc_res[pc_idx].bytes.empty()) {
+            if (auto cb = detail::make_validated_buffer(pc_res[pc_idx].bytes)) {
+                cb->set_str(0, "p"_hk, "");
+                cb->set_str(0, "pc"_hk, "");
+                cb->set_str(0, "mt"_hk, now);
+                batch.put_node(c, *cb);
+            }
+        }
+        ++pc_idx;
     }
     for (uint64_t z : zones) {
         batch.del_edge(z, "HAS_RESC", 1.0, sid);
     }
+
+    auto cerr = stage_delete_attached_meta_and_access(
+        *impl_, batch, sid, EntityType::Resource, res[3].neighbors, res[4].neighbors);
+    if (!cerr.ok()) return cerr;
+
     batch.del_node(sid);
     if (r.id != 0) batch.del_raw(index_key_id(EntityType::Resource, r.id));
     if (!r.name.empty()) batch.del_raw(index_key_name(EntityType::Resource, r.name));
@@ -875,7 +1194,7 @@ irods::error CatalogStore::add_child_resource(std::string_view parent_name,
     err = resolve_resource_name(child_name, child_sid);
     if (!err.ok()) return err;
     if (parent_sid == child_sid) {
-        return ERROR(CAT_INVALID_ARGUMENT, "Resource cannot be its own child");
+        return ERROR(HIERARCHY_ERROR, "Resource cannot be its own child");
     }
 
     auto pbuf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), parent_sid);
@@ -888,6 +1207,62 @@ irods::error CatalogStore::add_child_resource(std::string_view parent_name,
     morphe::Buffer cbuf = std::move(*cbuf_opt);
 
     const std::string cur_children(pbuf.view().try_get_str(0, "ch"_hk).value_or(""));
+    const auto existing_children = impl_->rpc_get_neighbors(impl_->local_cluster(), parent_sid, "PARENT_OF");
+    if (std::find(existing_children.begin(), existing_children.end(), child_sid) != existing_children.end() ||
+        has_child_in_list(cur_children, child_name)) {
+        return ERROR(HIERARCHY_ERROR,
+                     "Child resource '" + std::string(child_name) + "' is already linked to '" +
+                         std::string(parent_name) + "'");
+    }
+
+    // Cycle detection: walk CHILD_OF ancestors from parent_sid (bounded depth 128)
+    {
+        snowflake_id_t cur = parent_sid;
+        std::unordered_set<snowflake_id_t> visited;
+        visited.insert(cur);
+        for (int depth = 0; depth < 128; ++depth) {
+            const auto anc = impl_->rpc_get_neighbors(impl_->local_cluster(), cur, "CHILD_OF");
+            if (anc.empty()) break;
+            const snowflake_id_t psid = anc.front();
+            if (psid == child_sid) {
+                return ERROR(HIERARCHY_ERROR, "Adding child resource would create a hierarchy cycle");
+            }
+            if (!visited.insert(psid).second) break;
+            cur = psid;
+        }
+    }
+
+    // Detach any previous parent of child_sid atomically in the same batch
+    const auto old_parents = impl_->rpc_get_neighbors(impl_->local_cluster(), child_sid, "CHILD_OF");
+    const std::string now = detail::now_epoch_string();
+    morphekvg::MutationBatch batch;
+
+    if (!old_parents.empty()) {
+        std::vector<morphekvg::GraphReadOp> old_ops;
+        old_ops.reserve(old_parents.size());
+        for (uint64_t opsid : old_parents) {
+            old_ops.push_back({morphekvg::GraphReadKind::NodePayload, opsid, "", -999999.0, 1});
+        }
+        auto old_res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), old_ops);
+        if (!old_res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read previous parent resource via MultiRead");
+        }
+        const auto& old_res = *old_res_opt;
+        for (size_t i = 0; i < old_parents.size(); ++i) {
+            const uint64_t old_psid = old_parents[i];
+            batch.del_edge(child_sid, "CHILD_OF", 1.0, old_psid);
+            batch.del_edge(old_psid, "PARENT_OF", 1.0, child_sid);
+            if (old_psid != parent_sid && old_res[i].found && !old_res[i].bytes.empty()) {
+                if (auto old_pb = detail::make_validated_buffer(old_res[i].bytes)) {
+                    const std::string old_ch(old_pb->view().try_get_str(0, "ch"_hk).value_or(""));
+                    old_pb->set_str(0, "ch"_hk, strip_child_from_list(old_ch, child_name));
+                    old_pb->set_str(0, "mt"_hk, now);
+                    batch.put_node(old_psid, *old_pb);
+                }
+            }
+        }
+    }
+
     std::string entry(child_name);
     if (!context.empty()) {
         entry.push_back('{');
@@ -896,7 +1271,6 @@ irods::error CatalogStore::add_child_resource(std::string_view parent_name,
     }
     std::string next_children = cur_children.empty() ? entry : (cur_children + ";" + entry);
 
-    const std::string now = detail::now_epoch_string();
     pbuf.set_str(0, "ch"_hk, next_children);
     pbuf.set_str(0, "mt"_hk, now);
 
@@ -905,7 +1279,6 @@ irods::error CatalogStore::add_child_resource(std::string_view parent_name,
     cbuf.set_str(0, "pc"_hk, context);
     cbuf.set_str(0, "mt"_hk, now);
 
-    morphekvg::MutationBatch batch;
     batch.put_node(parent_sid, pbuf);
     batch.put_node(child_sid, cbuf);
     batch.add_edge(child_sid, "CHILD_OF", 1.0, parent_sid);
@@ -935,22 +1308,7 @@ irods::error CatalogStore::remove_child_resource(std::string_view parent_name,
 
     // Strip child_name (with optional {ctx}) from semicolon-separated list
     const std::string cur_ch(pbuf.view().try_get_str(0, "ch"_hk).value_or(""));
-    std::string rebuilt;
-    size_t pos = 0;
-    while (pos <= cur_ch.size()) {
-        const size_t semi = cur_ch.find(';', pos);
-        const std::string_view tok =
-            (semi == std::string::npos) ? std::string_view(cur_ch).substr(pos)
-                                        : std::string_view(cur_ch).substr(pos, semi - pos);
-        const size_t brace = tok.find('{');
-        const std::string_view tok_name = (brace == std::string_view::npos) ? tok : tok.substr(0, brace);
-        if (!tok.empty() && tok_name != child_name) {
-            if (!rebuilt.empty()) rebuilt.push_back(';');
-            rebuilt.append(tok);
-        }
-        if (semi == std::string::npos) break;
-        pos = semi + 1;
-    }
+    const std::string rebuilt = strip_child_from_list(cur_ch, child_name);
 
     const std::string now = detail::now_epoch_string();
     pbuf.set_str(0, "ch"_hk, rebuilt);
@@ -1031,8 +1389,9 @@ irods::error CatalogStore::register_collection(const collection& coll_in, coll_i
     if (c.parent_name.empty() && c.name != "/") {
         c.parent_name = derived_parent;
     }
+    const std::string local_zone = impl_->local_zone();
     if (c.owner_zone.empty()) {
-        c.owner_zone = impl_->cfg.local_zone_name;
+        c.owner_zone = local_zone;
     }
     if (c.inheritance.empty()) {
         c.inheritance = "0";
@@ -1082,7 +1441,7 @@ irods::error CatalogStore::register_collection(const collection& coll_in, coll_i
         batch.add_edge(sid, "CHILD_OF", 1.0, parent_sid);
         batch.add_edge(parent_sid, "PARENT_OF", 1.0, sid);
     }
-    if (c.name == "/" || c.name == "/" + impl_->cfg.local_zone_name) {
+    if (c.name == "/" || c.name == "/" + local_zone) {
         if (const snowflake_id_t zsid = get_zone_id(); zsid != 0) {
             batch.add_edge(zsid, "HAS_ROOT_COLL", 1.0, sid);
         }
@@ -1107,6 +1466,10 @@ irods::error CatalogStore::modify_collection(coll_id_t coll_id,
     }
     morphe::Buffer buf = std::move(*buf_opt);
     const std::string key = map_prop_key("Collection", prop);
+    if (key == "id" || key == "n" || key == "pn") {
+        return ERROR(CAT_INVALID_ARGUMENT,
+                     "Use rename_collection to modify collection path/parent");
+    }
     set_or_update_str_field(buf, key, value);
     buf.set_str(0, "mt"_hk, detail::now_epoch_string());
 
@@ -1121,7 +1484,7 @@ irods::error CatalogStore::modify_collection(coll_id_t coll_id,
 irods::error CatalogStore::rename_collection(std::string_view old_name, std::string_view new_name) {
     const std::string old_norm = detail::normalize_path(old_name);
     const std::string new_norm = detail::normalize_path(new_name);
-    if (old_norm.empty() || new_norm.empty() || old_norm == "/") {
+    if (old_norm.empty() || new_norm.empty() || old_norm == "/" || new_norm == "/") {
         return ERROR(CAT_INVALID_ARGUMENT, "Invalid collection rename path");
     }
     if (old_norm == new_norm) {
@@ -1139,6 +1502,24 @@ irods::error CatalogStore::rename_collection(std::string_view old_name, std::str
     if (resolve_id_from_index(EntityType::Collection, "path", new_norm) != 0) {
         return ERROR(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
                      "Destination collection already exists: " + new_norm);
+    }
+
+    const auto [new_root_parent, new_root_leaf] = detail::split_parent_and_leaf(new_norm);
+    if (new_root_parent.empty() || new_root_leaf.empty()) {
+        return ERROR(CAT_INVALID_ARGUMENT, "Invalid destination collection path: " + new_norm);
+    }
+    // Reject collision with an existing DataObject at the destination path
+    if (auto existing_do = impl_->rpc_get_raw_key(
+            impl_->local_cluster(), index_key_data_path(new_root_parent, new_root_leaf));
+        existing_do && detail::parse_sid_value(*existing_do).value_or(0) != 0) {
+        return ERROR(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
+                     "Destination path already exists as a data object: " + new_norm);
+    }
+    const snowflake_id_t new_parent_sid =
+        resolve_id_from_index(EntityType::Collection, "path", new_root_parent);
+    if (new_parent_sid == 0) {
+        return ERROR(CAT_UNKNOWN_COLLECTION,
+                     "Destination parent collection not found: " + new_root_parent);
     }
 
     // Fetch root + all descendant collections and data objects
@@ -1179,18 +1560,15 @@ irods::error CatalogStore::rename_collection(std::string_view old_name, std::str
         op.node_id = s;
         ops.push_back(std::move(op));
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read subtree payloads for collection rename");
+    }
+    const auto& res = *res_opt;
 
-    const auto [new_root_parent, new_root_leaf] = detail::split_parent_and_leaf(new_norm);
-    const snowflake_id_t new_parent_sid =
-        !new_root_parent.empty()
-            ? resolve_id_from_index(EntityType::Collection, "path", new_root_parent)
-            : 0;
     int64_t new_parent_irods_id = 0;
-    if (new_parent_sid != 0) {
-        if (auto pbuf = impl_->rpc_get_node_payload(impl_->local_cluster(), new_parent_sid)) {
-            new_parent_irods_id = pbuf->view().try_get_i64(0, "id"_hk).value_or(0);
-        }
+    if (auto pbuf = impl_->rpc_get_node_payload(impl_->local_cluster(), new_parent_sid)) {
+        new_parent_irods_id = pbuf->view().try_get_i64(0, "id"_hk).value_or(0);
     }
     const auto old_parents = impl_->rpc_get_neighbors(impl_->local_cluster(), root_sid, "CHILD_OF");
 
@@ -1199,9 +1577,14 @@ irods::error CatalogStore::rename_collection(std::string_view old_name, std::str
 
     for (size_t i = 0; i < coll_sids.size(); ++i) {
         if (i >= res.size() || !res[i].found || res[i].bytes.empty()) continue;
-        morphe::Buffer cb(reinterpret_cast<const uint8_t*>(res[i].bytes.data()), res[i].bytes.size());
+        auto cb_opt = detail::make_validated_buffer(res[i].bytes);
+        if (!cb_opt) continue;
+        morphe::Buffer cb = std::move(*cb_opt);
         collection c = deserialize_collection(cb.view());
         const std::string old_cpath = c.name;
+        if (old_cpath.size() < old_norm.size() || !old_cpath.starts_with(old_norm)) {
+            continue;
+        }
         const auto [old_p, old_leaf] = detail::split_parent_and_leaf(old_cpath);
         const std::string new_cpath =
             (old_cpath == old_norm) ? new_norm : (new_norm + old_cpath.substr(old_norm.size()));
@@ -1232,10 +1615,8 @@ irods::error CatalogStore::rename_collection(std::string_view old_name, std::str
                 batch.del_edge(root_sid, "CHILD_OF", 1.0, op_sid);
                 batch.del_edge(op_sid, "PARENT_OF", 1.0, root_sid);
             }
-            if (new_parent_sid != 0) {
-                batch.add_edge(root_sid, "CHILD_OF", 1.0, new_parent_sid);
-                batch.add_edge(new_parent_sid, "PARENT_OF", 1.0, root_sid);
-            }
+            batch.add_edge(root_sid, "CHILD_OF", 1.0, new_parent_sid);
+            batch.add_edge(new_parent_sid, "PARENT_OF", 1.0, root_sid);
         }
         if (!impl_->flush_if_chunk_full(batch)) {
             return ERROR(SYS_LIBRARY_ERROR, "Failed to flush collection rename batch");
@@ -1245,9 +1626,14 @@ irods::error CatalogStore::rename_collection(std::string_view old_name, std::str
     for (size_t i = 0; i < data_sids.size(); ++i) {
         const size_t ri = coll_sids.size() + i;
         if (ri >= res.size() || !res[ri].found || res[ri].bytes.empty()) continue;
-        morphe::Buffer db(reinterpret_cast<const uint8_t*>(res[ri].bytes.data()), res[ri].bytes.size());
+        auto db_opt = detail::make_validated_buffer(res[ri].bytes);
+        if (!db_opt) continue;
+        morphe::Buffer db = std::move(*db_opt);
         data_object d = deserialize_data_object(db.view());
         const std::string old_coll = d.coll_name;
+        if (old_coll.size() < old_norm.size() || !old_coll.starts_with(old_norm)) {
+            continue;
+        }
         const std::string new_coll =
             (old_coll == old_norm) ? new_norm : (new_norm + old_coll.substr(old_norm.size()));
         const std::string new_fp = detail::normalize_join_path(new_coll, d.name);
@@ -1276,7 +1662,7 @@ irods::error CatalogStore::rename_collection(std::string_view old_name, std::str
 }
 
 irods::error CatalogStore::is_collection_empty(coll_id_t coll_id, bool& out_is_empty) {
-    out_is_empty = true;
+    out_is_empty = false;
     const snowflake_id_t sid = resolve_id_from_index(EntityType::Collection, "id", std::to_string(coll_id));
     if (sid == 0) {
         return ERROR(CAT_UNKNOWN_COLLECTION, "Collection not found for ID: " + std::to_string(coll_id));
@@ -1297,18 +1683,22 @@ irods::error CatalogStore::is_collection_empty(coll_id_t coll_id, bool& out_is_e
     ops[1].key_or_label = "idx:DataObject:pn:" + dir_pfx;
     ops[1].limit = 1;
 
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
-    if (res.size() >= 1) {
-        for (const auto& [k, v] : res[0].kv_entries) {
-            if (auto sub_sid = detail::parse_sid_value(v); sub_sid && *sub_sid != sid) {
-                out_is_empty = false;
-                return SUCCESS();
-            }
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to check collection emptiness via MultiRead");
+    }
+    const auto& res = *res_opt;
+    for (const auto& [k, v] : res[0].kv_entries) {
+        if (auto sub_sid = detail::parse_sid_value(v); sub_sid && *sub_sid != sid) {
+            out_is_empty = false;
+            return SUCCESS();
         }
     }
-    if (res.size() >= 2 && !res[1].kv_entries.empty()) {
+    if (!res[1].kv_entries.empty()) {
         out_is_empty = false;
+        return SUCCESS();
     }
+    out_is_empty = true;
     return SUCCESS();
 }
 
@@ -1323,10 +1713,8 @@ irods::error CatalogStore::delete_collection(coll_id_t coll_id,
     }
 
     collection c;
-    if (!resolved_payload.empty() && resolved_payload.size() >= morphe::config::node_size) {
-        morphe::Buffer tmp(reinterpret_cast<const uint8_t*>(resolved_payload.data()),
-                           resolved_payload.size());
-        c = deserialize_collection(tmp.view());
+    if (auto tmp = detail::make_validated_buffer(resolved_payload)) {
+        c = deserialize_collection(tmp->view());
     } else {
         auto buf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
         if (!buf_opt) {
@@ -1343,71 +1731,33 @@ irods::error CatalogStore::delete_collection(coll_id_t coll_id,
     }
 
     // Fetch edges in one MultiRead
-    std::vector<morphekvg::GraphReadOp> ops(4);
+    std::vector<morphekvg::GraphReadOp> ops(5);
     ops[0] = {morphekvg::GraphReadKind::OutNeighbors, sid, "CHILD_OF", -999999.0, 16};
     ops[1] = {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000};
     ops[2] = {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000};
     ops[3] = {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_ROOT_COLL", -999999.0, 16};
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    ops[4] = {morphekvg::GraphReadKind::InNeighbors, sid, "FOR_OBJECT", -999999.0, 1000};
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read collection edges via MultiRead");
+    }
+    const auto& res = *res_opt;
 
     morphekvg::MutationBatch batch;
-    if (res.size() >= 1) {
-        for (uint64_t psid : res[0].neighbors) {
-            batch.del_edge(sid, "CHILD_OF", 1.0, psid);
-            batch.del_edge(psid, "PARENT_OF", 1.0, sid);
-        }
+    for (uint64_t psid : res[0].neighbors) {
+        batch.del_edge(sid, "CHILD_OF", 1.0, psid);
+        batch.del_edge(psid, "PARENT_OF", 1.0, sid);
     }
-    if (res.size() >= 4) {
-        for (uint64_t zsid : res[3].neighbors) {
-            batch.del_edge(zsid, "HAS_ROOT_COLL", 1.0, sid);
-        }
+    for (uint64_t zsid : res[3].neighbors) {
+        batch.del_edge(zsid, "HAS_ROOT_COLL", 1.0, sid);
     }
-
-    // Clean attached metadata + PropertyIndex entries
-    if (res.size() >= 2 && !res[1].neighbors.empty()) {
-        std::vector<morphekvg::GraphReadOp> mops;
-        mops.reserve(res[1].neighbors.size());
-        for (uint64_t msid : res[1].neighbors) {
-            mops.push_back({morphekvg::GraphReadKind::NodePayload, msid, "", -999999.0, 1});
-        }
-        auto mres = impl_->rpc_execute_multi_read(impl_->local_cluster(), mops);
-        const std::string scope = avu_property_scope(EntityType::Collection);
-        for (size_t i = 0; i < res[1].neighbors.size(); ++i) {
-            const uint64_t msid = res[1].neighbors[i];
-            batch.del_edge(sid, "HAS_METADATA", 1.0, msid);
-            batch.del_node(msid);
-            batch.del_raw(index_key_type_entry(EntityType::Metadata, msid));
-            if (i < mres.size() && mres[i].found && !mres[i].bytes.empty()) {
-                morphe::Buffer mb(reinterpret_cast<const uint8_t*>(mres[i].bytes.data()),
-                                  mres[i].bytes.size());
-                const avu a = deserialize_avu(mb.view());
-                if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
-                batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
-                detail::append_avu_pidx_dels(batch, scope, a.attribute, a.value, a.units, sid);
-            }
-        }
+    for (uint64_t tsid : res[4].neighbors) {
+        batch.del_edge(tsid, "FOR_OBJECT", 1.0, sid);
     }
 
-    // Clean attached Access nodes
-    if (res.size() >= 3 && !res[2].neighbors.empty()) {
-        std::vector<morphekvg::GraphReadOp> aops;
-        aops.reserve(res[2].neighbors.size());
-        for (uint64_t asid : res[2].neighbors) {
-            aops.push_back({morphekvg::GraphReadKind::OutNeighbors, asid, "GRANTED_TO", -999999.0, 16});
-        }
-        auto ares = impl_->rpc_execute_multi_read(impl_->local_cluster(), aops);
-        for (size_t i = 0; i < res[2].neighbors.size(); ++i) {
-            const uint64_t asid = res[2].neighbors[i];
-            batch.del_edge(sid, "HAS_ACCESS", 1.0, asid);
-            if (i < ares.size()) {
-                for (uint64_t usid : ares[i].neighbors) {
-                    batch.del_edge(asid, "GRANTED_TO", 1.0, usid);
-                }
-            }
-            batch.del_node(asid);
-            batch.del_raw(index_key_type_entry(EntityType::Access, asid));
-        }
-    }
+    auto cerr = stage_delete_attached_meta_and_access(
+        *impl_, batch, sid, EntityType::Collection, res[1].neighbors, res[2].neighbors);
+    if (!cerr.ok()) return cerr;
 
     const auto [p_path, leaf] = detail::split_parent_and_leaf(c.name);
     batch.del_node(sid);
@@ -1415,6 +1765,7 @@ irods::error CatalogStore::delete_collection(coll_id_t coll_id,
     if (!c.name.empty()) {
         batch.del_raw(index_key_name(EntityType::Collection, c.name));
         batch.del_raw(index_key_coll_path(c.name));
+        batch.del_raw("lquota:" + detail::normalize_path(c.name));
         if (c.name != "/") {
             batch.del_raw(detail::index_key_coll_parent_name(p_path, leaf));
         }
@@ -1500,7 +1851,7 @@ irods::error CatalogStore::register_data_object(const data_object& obj_in,
         }
     }
 
-    if (d.coll_name.empty()) {
+    if (coll_sid == 0 || d.coll_name.empty()) {
         return ERROR(CAT_UNKNOWN_COLLECTION, "Parent collection not found for data object");
     }
     d.full_path = detail::normalize_join_path(d.coll_name, d.name);
@@ -1523,7 +1874,7 @@ irods::error CatalogStore::register_data_object(const data_object& obj_in,
     const std::string now = detail::now_epoch_string();
     if (d.create_ts.empty()) d.create_ts = now;
     if (d.modify_ts.empty()) d.modify_ts = now;
-    if (d.owner_zone.empty()) d.owner_zone = impl_->cfg.local_zone_name;
+    if (d.owner_zone.empty()) d.owner_zone = impl_->local_zone();
     if (d.type.empty()) d.type = "generic";
     if (initial_repl != nullptr && d.size == 0 && initial_repl->size > 0) {
         d.size = static_cast<uint64_t>(initial_repl->size);
@@ -1574,24 +1925,33 @@ irods::error CatalogStore::delete_data_object(data_id_t id) {
         return ERROR(CAT_NO_ROWS_FOUND, "Data object not found for ID: " + std::to_string(id));
     }
 
-    // Fetch payload + all outgoing edges in 1 MultiRead
-    std::vector<morphekvg::GraphReadOp> ops(5);
+    // Fetch payload + all incident edges in 1 MultiRead
+    std::vector<morphekvg::GraphReadOp> ops(6);
     ops[0] = {morphekvg::GraphReadKind::NodePayload, data_sid, "", -999999.0, 1};
     ops[1] = {morphekvg::GraphReadKind::OutNeighbors, data_sid, "IN_COLLECTION", -999999.0, 16};
     ops[2] = {morphekvg::GraphReadKind::OutNeighbors, data_sid, "HAS_REPLICA", -999999.0, 1000};
     ops[3] = {morphekvg::GraphReadKind::OutNeighbors, data_sid, "HAS_METADATA", -999999.0, 10000};
     ops[4] = {morphekvg::GraphReadKind::OutNeighbors, data_sid, "HAS_ACCESS", -999999.0, 10000};
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    ops[5] = {morphekvg::GraphReadKind::InNeighbors, data_sid, "FOR_OBJECT", -999999.0, 1000};
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read data object details via MultiRead");
+    }
+    const auto& res = *res_opt;
     if (res.empty() || !res[0].found || res[0].bytes.empty()) {
         return ERROR(CAT_NO_ROWS_FOUND, "Data object payload missing");
     }
-    morphe::Buffer db(reinterpret_cast<const uint8_t*>(res[0].bytes.data()), res[0].bytes.size());
-    const data_object d = deserialize_data_object(db.view());
+    auto db_opt = detail::make_validated_buffer(res[0].bytes);
+    if (!db_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Corrupt data object payload");
+    }
+    const data_object d = deserialize_data_object(db_opt->view());
 
     const auto& coll_sids = res[1].neighbors;
     const auto& repl_sids = res[2].neighbors;
     const auto& meta_sids = res[3].neighbors;
     const auto& acc_sids = res[4].neighbors;
+    const auto& ticket_sids = res[5].neighbors;
 
     // Fetch secondary details (replica STORED_ON, metadata payloads, access GRANTED_TO) in 1 MultiRead
     std::vector<morphekvg::GraphReadOp> sub_ops;
@@ -1605,20 +1965,28 @@ irods::error CatalogStore::delete_data_object(data_id_t id) {
     for (uint64_t asid : acc_sids) {
         sub_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, asid, "GRANTED_TO", -999999.0, 16});
     }
-    auto sub_res = impl_->rpc_execute_multi_read(impl_->local_cluster(), sub_ops);
+    std::vector<morphekvg::GraphReadResult> sub_res;
+    if (!sub_ops.empty()) {
+        auto sub_res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), sub_ops);
+        if (!sub_res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read data object dependencies via MultiRead");
+        }
+        sub_res = std::move(*sub_res_opt);
+    }
 
     morphekvg::MutationBatch batch;
     for (uint64_t csid : coll_sids) {
         batch.del_edge(data_sid, "IN_COLLECTION", 1.0, csid);
     }
+    for (uint64_t tsid : ticket_sids) {
+        batch.del_edge(tsid, "FOR_OBJECT", 1.0, data_sid);
+    }
 
     size_t idx = 0;
     for (uint64_t rsid : repl_sids) {
         batch.del_edge(data_sid, "HAS_REPLICA", 1.0, rsid);
-        if (idx < sub_res.size()) {
-            for (uint64_t resc_sid : sub_res[idx].neighbors) {
-                batch.del_edge(rsid, "STORED_ON", 1.0, resc_sid);
-            }
+        for (uint64_t resc_sid : sub_res[idx].neighbors) {
+            batch.del_edge(rsid, "STORED_ON", 1.0, resc_sid);
         }
         batch.del_node(rsid);
         batch.del_raw(index_key_type_entry(EntityType::Replica, rsid));
@@ -1630,23 +1998,21 @@ irods::error CatalogStore::delete_data_object(data_id_t id) {
         batch.del_edge(data_sid, "HAS_METADATA", 1.0, msid);
         batch.del_node(msid);
         batch.del_raw(index_key_type_entry(EntityType::Metadata, msid));
-        if (idx < sub_res.size() && sub_res[idx].found && !sub_res[idx].bytes.empty()) {
-            morphe::Buffer mb(reinterpret_cast<const uint8_t*>(sub_res[idx].bytes.data()),
-                              sub_res[idx].bytes.size());
-            const avu a = deserialize_avu(mb.view());
-            if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
-            batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
-            detail::append_avu_pidx_dels(batch, avu_scope, a.attribute, a.value, a.units, data_sid);
+        if (sub_res[idx].found && !sub_res[idx].bytes.empty()) {
+            if (auto mb = detail::make_validated_buffer(sub_res[idx].bytes)) {
+                const avu a = deserialize_avu(mb->view());
+                if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
+                batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
+                detail::append_avu_pidx_dels(batch, avu_scope, a.attribute, a.value, a.units, data_sid);
+            }
         }
         ++idx;
     }
 
     for (uint64_t asid : acc_sids) {
         batch.del_edge(data_sid, "HAS_ACCESS", 1.0, asid);
-        if (idx < sub_res.size()) {
-            for (uint64_t usid : sub_res[idx].neighbors) {
-                batch.del_edge(asid, "GRANTED_TO", 1.0, usid);
-            }
+        for (uint64_t usid : sub_res[idx].neighbors) {
+            batch.del_edge(asid, "GRANTED_TO", 1.0, usid);
         }
         batch.del_node(asid);
         batch.del_raw(index_key_type_entry(EntityType::Access, asid));
@@ -1680,6 +2046,10 @@ irods::error CatalogStore::modify_data_object(data_id_t obj_id,
     }
     morphe::Buffer buf = std::move(*buf_opt);
     const std::string key = map_prop_key("DataObject", prop);
+    if (key == "id" || key == "cid" || key == "n" || key == "pn" || key == "fp") {
+        return ERROR(CAT_INVALID_ARGUMENT,
+                     "Use rename_object or move_data_object to modify data object identity/path");
+    }
     if (key == "sz") {
         if (auto iv = detail::parse_i64_dec(value)) {
             set_or_update_i64_field(buf, key, *iv);
@@ -1917,19 +2287,28 @@ irods::error CatalogStore::modify_replicas_for_data_object(
     }
 
     std::vector<morphekvg::GraphReadOp> ops;
-    ops.reserve(repl_sids.size());
+    ops.reserve(repl_sids.size() * 2);
     for (uint64_t rsid : repl_sids) {
         ops.push_back({morphekvg::GraphReadKind::NodePayload, rsid, "", -999999.0, 1});
+        ops.push_back({morphekvg::GraphReadKind::OutNeighbors, rsid, "STORED_ON", -999999.0, 16});
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read replicas via MultiRead");
+    }
+    const auto& res = *res_opt;
 
     const std::string now = detail::now_epoch_string();
     morphekvg::MutationBatch batch;
     size_t updated_count = 0;
 
     for (size_t i = 0; i < repl_sids.size(); ++i) {
-        if (i >= res.size() || !res[i].found || res[i].bytes.empty()) continue;
-        morphe::Buffer rb(reinterpret_cast<const uint8_t*>(res[i].bytes.data()), res[i].bytes.size());
+        const auto& pay_r = res[i * 2];
+        const auto& edge_r = res[i * 2 + 1];
+        if (!pay_r.found || pay_r.bytes.empty()) continue;
+        auto rb_opt = detail::make_validated_buffer(pay_r.bytes);
+        if (!rb_opt) continue;
+        morphe::Buffer rb = std::move(*rb_opt);
         const replica r = deserialize_replica(rb.view());
         const bool is_target = all_replicas ||
                                (resc_hier.empty() ? (r.replica_number == repl_num)
@@ -1938,6 +2317,7 @@ irods::error CatalogStore::modify_replicas_for_data_object(
             continue;
         }
         bool modified = false;
+        std::optional<int64_t> new_rid;
         for (const auto& [prop, val] : updates) {
             const std::string key = map_prop_key("Replica", prop);
             if (!is_target && key != "st") {
@@ -1946,6 +2326,7 @@ irods::error CatalogStore::modify_replicas_for_data_object(
             if (key == "sz" || key == "rid") {
                 if (auto iv = detail::parse_i64_dec(val)) {
                     set_or_update_i64_field(rb, key, *iv);
+                    if (key == "rid") new_rid = *iv;
                     modified = true;
                 }
             } else {
@@ -1954,6 +2335,19 @@ irods::error CatalogStore::modify_replicas_for_data_object(
             }
         }
         if (modified) {
+            if (new_rid.has_value() && *new_rid != static_cast<int64_t>(r.resource_id)) {
+                for (uint64_t old_resc_sid : edge_r.neighbors) {
+                    batch.del_edge(repl_sids[i], "STORED_ON", 1.0, old_resc_sid);
+                }
+                if (r.resource_id != 0) {
+                    batch.del_edge(repl_sids[i], "STORED_ON", 1.0,
+                                   make_id(EntityType::Resource, r.resource_id));
+                }
+                if (*new_rid > 0) {
+                    batch.add_edge(repl_sids[i], "STORED_ON", 1.0,
+                                   make_id(EntityType::Resource, static_cast<uint64_t>(*new_rid)));
+                }
+            }
             rb.set_str(0, "mt"_hk, now);
             batch.put_node(repl_sids[i], rb);
             ++updated_count;
@@ -1982,12 +2376,102 @@ irods::error CatalogStore::modify_data_object_and_replica(
         return ERROR(CAT_NO_ROWS_FOUND, "Data object not found");
     }
 
-    auto dbuf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), data_sid);
-    if (!dbuf_opt) {
+    std::vector<morphekvg::GraphReadOp> init_ops = {
+        {morphekvg::GraphReadKind::NodePayload, data_sid, "", -999999.0, 1},
+        {morphekvg::GraphReadKind::OutNeighbors, data_sid, "HAS_REPLICA", -999999.0, 1000},
+    };
+    auto init_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), init_ops);
+    if (!init_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read data object and replica links via MultiRead");
+    }
+    const auto& init_res = *init_opt;
+    if (!init_res[0].found || init_res[0].bytes.empty()) {
         return ERROR(CAT_NO_ROWS_FOUND, "Data object payload missing");
     }
+    auto dbuf_opt = detail::make_validated_buffer(init_res[0].bytes);
+    if (!dbuf_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Corrupt data object payload");
+    }
     morphe::Buffer dbuf = std::move(*dbuf_opt);
+
+    const auto& repl_sids = init_res[1].neighbors;
+    if (repl_sids.empty()) {
+        return ERROR(CAT_NO_ROWS_FOUND, "No replicas found for data object");
+    }
+
+    std::vector<morphekvg::GraphReadOp> rops;
+    rops.reserve(repl_sids.size() * 2);
+    for (uint64_t rsid : repl_sids) {
+        rops.push_back({morphekvg::GraphReadKind::NodePayload, rsid, "", -999999.0, 1});
+        rops.push_back({morphekvg::GraphReadKind::OutNeighbors, rsid, "STORED_ON", -999999.0, 16});
+    }
+    auto rres_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), rops);
+    if (!rres_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read replica payloads via MultiRead");
+    }
+    const auto& rres = *rres_opt;
+
     const std::string now = detail::now_epoch_string();
+    morphekvg::MutationBatch batch;
+
+    size_t matched_replicas = 0;
+    for (size_t i = 0; i < repl_sids.size(); ++i) {
+        const auto& pay_r = rres[i * 2];
+        const auto& edge_r = rres[i * 2 + 1];
+        if (!pay_r.found || pay_r.bytes.empty()) continue;
+        auto rb_opt = detail::make_validated_buffer(pay_r.bytes);
+        if (!rb_opt) continue;
+        morphe::Buffer rb = std::move(*rb_opt);
+        const replica r = deserialize_replica(rb.view());
+        const bool is_target = all_replicas ||
+                               (resc_hier.empty() ? (r.replica_number == repl_num)
+                                                  : (r.resc_hier == resc_hier));
+        if (!is_target && !all_repl_status) {
+            continue;
+        }
+        if (is_target) {
+            ++matched_replicas;
+        }
+        bool modified = false;
+        std::optional<int64_t> new_rid;
+        for (const auto& [prop, val] : updates) {
+            const std::string key = map_prop_key("Replica", prop);
+            if (!is_target && key != "st") {
+                continue;
+            }
+            if (key == "sz" || key == "rid") {
+                if (auto iv = detail::parse_i64_dec(val)) {
+                    set_or_update_i64_field(rb, key, *iv);
+                    if (key == "rid") new_rid = *iv;
+                    modified = true;
+                }
+            } else {
+                set_or_update_str_field(rb, key, val);
+                modified = true;
+            }
+        }
+        if (modified) {
+            if (new_rid.has_value() && *new_rid != static_cast<int64_t>(r.resource_id)) {
+                for (uint64_t old_resc_sid : edge_r.neighbors) {
+                    batch.del_edge(repl_sids[i], "STORED_ON", 1.0, old_resc_sid);
+                }
+                if (r.resource_id != 0) {
+                    batch.del_edge(repl_sids[i], "STORED_ON", 1.0,
+                                   make_id(EntityType::Resource, r.resource_id));
+                }
+                if (*new_rid > 0) {
+                    batch.add_edge(repl_sids[i], "STORED_ON", 1.0,
+                                   make_id(EntityType::Resource, static_cast<uint64_t>(*new_rid)));
+                }
+            }
+            rb.set_str(0, "mt"_hk, now);
+            batch.put_node(repl_sids[i], rb);
+        }
+    }
+
+    if (matched_replicas == 0) {
+        return ERROR(CAT_NO_ROWS_FOUND, "Target replica not found for data object");
+    }
 
     bool data_changed = false;
     for (const auto& [prop, val] : updates) {
@@ -2005,17 +2489,11 @@ irods::error CatalogStore::modify_data_object_and_replica(
     }
     if (data_changed) {
         dbuf.set_str(0, "mt"_hk, now);
-        morphekvg::MutationBatch dbatch;
-        dbatch.put_node(data_sid, dbuf);
-        if (!impl_->commit_batch(dbatch)) {
-            return ERROR(SYS_LIBRARY_ERROR, "Failed to update data object");
-        }
+        batch.put_node(data_sid, dbuf);
     }
 
-    auto rerr = modify_replicas_for_data_object(
-        data_id, repl_num, resc_hier, updates, all_repl_status, all_replicas);
-    if (!rerr.ok() && rerr.code() != CAT_NO_ROWS_FOUND) {
-        return rerr;
+    if (!impl_->commit_batch(batch)) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to atomically update data object and replica");
     }
     return SUCCESS();
 }
@@ -2035,14 +2513,21 @@ uint32_t CatalogStore::get_next_replica_number(data_id_t data_id) {
     for (uint64_t rsid : repl_sids) {
         ops.push_back({morphekvg::GraphReadKind::NodePayload, rsid, "", -999999.0, 1});
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return std::numeric_limits<uint32_t>::max();
+    }
     int64_t max_rn = -1;
-    for (const auto& r : res) {
+    for (const auto& r : *res_opt) {
         if (!r.found || r.bytes.empty()) continue;
-        morphe::Buffer rb(reinterpret_cast<const uint8_t*>(r.bytes.data()), r.bytes.size());
-        if (auto rn = rb.view().try_get_i64(0, "rn"_hk); rn && *rn > max_rn) {
+        auto rb = detail::make_validated_buffer(r.bytes);
+        if (!rb) continue;
+        if (auto rn = rb->view().try_get_i64(0, "rn"_hk); rn && *rn > max_rn) {
             max_rn = *rn;
         }
+    }
+    if (max_rn >= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        return std::numeric_limits<uint32_t>::max();
     }
     return static_cast<uint32_t>(max_rn + 1);
 }
@@ -2182,7 +2667,8 @@ irods::error CatalogStore::calculate_usage(std::string_view user_name,
                                            std::string_view resc_name,
                                            int64_t& out_usage) {
     out_usage = 0;
-    const auto [uname, zname] = split_user_and_zone(user_name, "", impl_->cfg.local_zone_name);
+    const std::string local_zone = impl_->local_zone();
+    const auto [uname, zname] = split_user_and_zone(user_name, "", local_zone);
     int64_t target_resc_id = 0;
     if (!resc_name.empty() && resc_name != "total") {
         snowflake_id_t rsid = 0;
@@ -2208,19 +2694,37 @@ irods::error CatalogStore::calculate_usage(std::string_view user_name,
             ops.push_back({morphekvg::GraphReadKind::OutNeighbors, *sid, "HAS_REPLICA", -999999.0, 64});
         }
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read data objects for usage calculation");
+    }
+    const auto& res = *res_opt;
+
+    auto safe_add_usage = [&](int64_t delta) -> bool {
+        if (delta <= 0) return true;
+        if (delta > std::numeric_limits<int64_t>::max() - out_usage) {
+            return false;
+        }
+        out_usage += delta;
+        return true;
+    };
 
     std::vector<snowflake_id_t> repl_sids;
     for (size_t i = 0; i < dsids.size(); ++i) {
         const auto& nr = res[i * 2];
         const auto& er = res[i * 2 + 1];
         if (!nr.found || nr.bytes.empty()) continue;
-        morphe::Buffer db(reinterpret_cast<const uint8_t*>(nr.bytes.data()), nr.bytes.size());
-        const data_object d = deserialize_data_object(db.view());
-        if (d.owner_name != uname) continue;
+        auto db = detail::make_validated_buffer(nr.bytes);
+        if (!db) continue;
+        const data_object d = deserialize_data_object(db->view());
+        const std::string eff_oz = d.owner_zone.empty() ? local_zone : d.owner_zone;
+        if (d.owner_name != uname || eff_oz != zname) continue;
         if (er.neighbors.empty()) {
             if (target_resc_id == 0) {
-                out_usage += static_cast<int64_t>(d.size);
+                if (d.size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+                    !safe_add_usage(static_cast<int64_t>(d.size))) {
+                    return ERROR(SYS_INTERNAL_ERR, "User usage total overflow");
+                }
             }
         } else {
             for (uint64_t rsid : er.neighbors) {
@@ -2235,13 +2739,19 @@ irods::error CatalogStore::calculate_usage(std::string_view user_name,
         for (uint64_t rsid : repl_sids) {
             rops.push_back({morphekvg::GraphReadKind::NodePayload, rsid, "", -999999.0, 1});
         }
-        auto rres = impl_->rpc_execute_multi_read(impl_->local_cluster(), rops);
-        for (const auto& rr : rres) {
+        auto rres_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), rops);
+        if (!rres_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read replicas for usage calculation");
+        }
+        for (const auto& rr : *rres_opt) {
             if (!rr.found || rr.bytes.empty()) continue;
-            morphe::Buffer rb(reinterpret_cast<const uint8_t*>(rr.bytes.data()), rr.bytes.size());
-            const replica r = deserialize_replica(rb.view());
+            auto rb = detail::make_validated_buffer(rr.bytes);
+            if (!rb) continue;
+            const replica r = deserialize_replica(rb->view());
             if (target_resc_id == 0 || static_cast<int64_t>(r.resource_id) == target_resc_id) {
-                out_usage += r.size;
+                if (!safe_add_usage(r.size)) {
+                    return ERROR(SYS_INTERNAL_ERR, "User usage total overflow");
+                }
             }
         }
     }
@@ -2297,11 +2807,21 @@ irods::error CatalogStore::calculate_logical_usage(std::string_view coll_name, i
             ops.push_back({morphekvg::GraphReadKind::NodePayload, *sid, "", -999999.0, 1});
         }
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
-    for (const auto& r : res) {
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read data objects for logical usage calculation");
+    }
+    for (const auto& r : *res_opt) {
         if (!r.found || r.bytes.empty()) continue;
-        morphe::Buffer db(reinterpret_cast<const uint8_t*>(r.bytes.data()), r.bytes.size());
-        out_usage += db.view().try_get_i64(0, "sz"_hk).value_or(0);
+        auto db = detail::make_validated_buffer(r.bytes);
+        if (!db) continue;
+        const int64_t sz = db->view().try_get_i64(0, "sz"_hk).value_or(0);
+        if (sz > 0) {
+            if (sz > std::numeric_limits<int64_t>::max() - out_usage) {
+                return ERROR(SYS_INTERNAL_ERR, "Logical usage total overflow");
+            }
+            out_usage += sz;
+        }
     }
     return SUCCESS();
 }
@@ -2590,11 +3110,15 @@ irods::error CatalogStore::has_specific_query(std::string_view alias_or_sql, boo
             ops.push_back({morphekvg::GraphReadKind::NodePayload, *sid, "", -999999.0, 1});
         }
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
-    for (const auto& r : res) {
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read specific queries via MultiRead");
+    }
+    for (const auto& r : *res_opt) {
         if (!r.found || r.bytes.empty()) continue;
-        morphe::Buffer buf(reinterpret_cast<const uint8_t*>(r.bytes.data()), r.bytes.size());
-        if (auto sql = buf.view().try_get_str(0, "sql"_hk); sql && *sql == alias_or_sql) {
+        auto buf = detail::make_validated_buffer(r.bytes);
+        if (!buf) continue;
+        if (auto sql = buf->view().try_get_str(0, "sql"_hk); sql && *sql == alias_or_sql) {
             out_has = true;
             return SUCCESS();
         }

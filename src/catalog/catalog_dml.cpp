@@ -188,6 +188,8 @@ struct BatchDmlState {
     morphekvg::MutationBatch batch;
     std::unordered_map<snowflake_id_t, StagedNode> staged;
     std::unordered_set<snowflake_id_t> deleted;
+    std::unordered_map<snowflake_id_t, std::vector<snowflake_id_t>> staged_meta_owners;
+    std::unordered_map<snowflake_id_t, std::vector<snowflake_id_t>> staged_owner_metas;
     size_t affected_rows = 0;
 };
 
@@ -281,7 +283,402 @@ void index_entity_keys(morphekvg::MutationBatch& batch,
     }
 }
 
-std::vector<std::pair<snowflake_id_t, morphe::Buffer>> find_matching_dml_targets(
+irods::error resolve_avu_owner_types(CatalogImpl& impl,
+                                     const BatchDmlState& state,
+                                     const std::vector<snowflake_id_t>& owner_sids,
+                                     std::unordered_map<snowflake_id_t, EntityType>& out_types) {
+    static constexpr EntityType kAvuOwnerTypes[] = {
+        EntityType::DataObject,
+        EntityType::Collection,
+        EntityType::User,
+        EntityType::Resource,
+        EntityType::Zone,
+    };
+
+    std::vector<snowflake_id_t> to_lookup;
+    for (snowflake_id_t osid : owner_sids) {
+        if (out_types.count(osid) > 0) continue;
+        if (auto sit = state.staged.find(osid); sit != state.staged.end()) {
+            if (auto et = detail::parse_avu_entity_type(sit->second.entity_type)) {
+                out_types[osid] = (*et == EntityType::Group) ? EntityType::User : *et;
+                continue;
+            }
+        }
+        to_lookup.push_back(osid);
+    }
+
+    if (to_lookup.empty()) {
+        return SUCCESS();
+    }
+
+    std::vector<morphekvg::GraphReadOp> ops;
+    ops.reserve(to_lookup.size() * 5);
+    for (snowflake_id_t osid : to_lookup) {
+        for (EntityType et : kAvuOwnerTypes) {
+            ops.push_back({morphekvg::GraphReadKind::RawKey, 0, index_key_type_entry(et, osid),
+                           -999999.0, 1});
+        }
+    }
+    auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to resolve AVU owner entity types via MultiRead");
+    }
+    const auto& res = *res_opt;
+    for (size_t i = 0; i < to_lookup.size(); ++i) {
+        for (size_t t = 0; t < 5; ++t) {
+            if (res[i * 5 + t].found) {
+                out_types[to_lookup[i]] = kAvuOwnerTypes[t];
+                break;
+            }
+        }
+    }
+    return SUCCESS();
+}
+
+irods::error collect_surviving_sibling_avus(
+    CatalogImpl& impl,
+    const BatchDmlState& state,
+    snowflake_id_t owner_sid,
+    const std::unordered_set<snowflake_id_t>& excluded_meta_sids,
+    std::vector<avu>& out_remaining) {
+    out_remaining.clear();
+    auto attached_opt = detail::fetch_attached_avus(impl, owner_sid);
+    if (!attached_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to fetch sibling AVUs for owner");
+    }
+
+    std::unordered_set<snowflake_id_t> seen_meta;
+    for (const auto& item : *attached_opt) {
+        seen_meta.insert(item.meta_sid);
+        if (excluded_meta_sids.count(item.meta_sid) > 0 || state.deleted.count(item.meta_sid) > 0) {
+            continue;
+        }
+        if (auto sit = state.staged.find(item.meta_sid); sit != state.staged.end()) {
+            out_remaining.push_back(deserialize_avu(sit->second.buf.view()));
+        } else {
+            out_remaining.push_back(item.data);
+        }
+    }
+
+    // Also include any in-batch inserted Metadata attached to this owner
+    if (auto oit = state.staged_owner_metas.find(owner_sid); oit != state.staged_owner_metas.end()) {
+        for (snowflake_id_t msid : oit->second) {
+            if (!seen_meta.insert(msid).second) continue;
+            if (excluded_meta_sids.count(msid) > 0 || state.deleted.count(msid) > 0) continue;
+            if (auto sit = state.staged.find(msid); sit != state.staged.end()) {
+                out_remaining.push_back(deserialize_avu(sit->second.buf.view()));
+            }
+        }
+    }
+    return SUCCESS();
+}
+
+std::vector<snowflake_id_t> gather_meta_owners(CatalogImpl& impl,
+                                               const BatchDmlState& state,
+                                               snowflake_id_t meta_sid) {
+    std::vector<snowflake_id_t> owners;
+    std::unordered_set<snowflake_id_t> seen;
+    for (uint64_t osid : impl.rpc_get_in_neighbors(impl.local_cluster(), meta_sid, "HAS_METADATA")) {
+        if (osid != 0 && seen.insert(osid).second) {
+            owners.push_back(osid);
+        }
+    }
+    if (auto it = state.staged_meta_owners.find(meta_sid); it != state.staged_meta_owners.end()) {
+        for (snowflake_id_t osid : it->second) {
+            if (osid != 0 && seen.insert(osid).second) {
+                owners.push_back(osid);
+            }
+        }
+    }
+    return owners;
+}
+
+irods::error stage_entity_cleanup_for_remove(CatalogImpl& impl,
+                                             BatchDmlState& state,
+                                             std::string_view entity_type,
+                                             snowflake_id_t sid,
+                                             morphe::BufferView bv) {
+    auto clean_attached_metas_and_accesses =
+        [&](EntityType owner_et,
+            const std::vector<uint64_t>& meta_sids,
+            const std::vector<uint64_t>& acc_sids,
+            const std::vector<uint64_t>& repl_sids) -> irods::error {
+        std::vector<morphekvg::GraphReadOp> sub_ops;
+        sub_ops.reserve(repl_sids.size() + meta_sids.size() + acc_sids.size());
+        for (uint64_t rsid : repl_sids) {
+            sub_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, rsid, "STORED_ON", -999999.0, 16});
+        }
+        for (uint64_t msid : meta_sids) {
+            sub_ops.push_back({morphekvg::GraphReadKind::NodePayload, msid, "", -999999.0, 1});
+        }
+        for (uint64_t asid : acc_sids) {
+            sub_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, asid, "GRANTED_TO", -999999.0, 16});
+        }
+        std::vector<morphekvg::GraphReadResult> sub_res;
+        if (!sub_ops.empty()) {
+            auto sub_opt = impl.rpc_execute_multi_read(impl.local_cluster(), sub_ops);
+            if (!sub_opt) {
+                return ERROR(SYS_LIBRARY_ERROR, "Failed to read attached entities for DML REMOVE");
+            }
+            sub_res = std::move(*sub_opt);
+        }
+
+        size_t idx = 0;
+        for (uint64_t rsid : repl_sids) {
+            state.batch.del_edge(sid, "HAS_REPLICA", 1.0, rsid);
+            for (uint64_t resc_sid : sub_res[idx].neighbors) {
+                state.batch.del_edge(rsid, "STORED_ON", 1.0, resc_sid);
+            }
+            state.batch.del_node(rsid);
+            state.batch.del_raw(index_key_type_entry(EntityType::Replica, rsid));
+            state.deleted.insert(rsid);
+            state.staged.erase(rsid);
+            ++idx;
+        }
+
+        const std::string scope = avu_property_scope(owner_et);
+        for (uint64_t msid : meta_sids) {
+            state.batch.del_edge(sid, "HAS_METADATA", 1.0, msid);
+            state.batch.del_node(msid);
+            state.batch.del_raw(index_key_type_entry(EntityType::Metadata, msid));
+            if (sub_res[idx].found && !sub_res[idx].bytes.empty()) {
+                if (auto mb = detail::make_validated_buffer(sub_res[idx].bytes)) {
+                    const avu a = deserialize_avu(mb->view());
+                    if (a.id != 0) state.batch.del_raw(index_key_id(EntityType::Metadata, a.id));
+                    state.batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
+                    detail::append_avu_pidx_dels(
+                        state.batch, scope, a.attribute, a.value, a.units, sid);
+                }
+            }
+            state.deleted.insert(msid);
+            state.staged.erase(msid);
+            ++idx;
+        }
+
+        for (uint64_t asid : acc_sids) {
+            state.batch.del_edge(sid, "HAS_ACCESS", 1.0, asid);
+            for (uint64_t usid : sub_res[idx].neighbors) {
+                state.batch.del_edge(asid, "GRANTED_TO", 1.0, usid);
+            }
+            state.batch.del_node(asid);
+            state.batch.del_raw(index_key_type_entry(EntityType::Access, asid));
+            state.deleted.insert(asid);
+            state.staged.erase(asid);
+            ++idx;
+        }
+        return SUCCESS();
+    };
+
+    if (entity_type == "DataObject") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "IN_COLLECTION", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_REPLICA", -999999.0, 1000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "FOR_OBJECT", -999999.0, 1000},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read DataObject edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t csid : res[0].neighbors) state.batch.del_edge(sid, "IN_COLLECTION", 1.0, csid);
+        for (uint64_t tsid : res[4].neighbors) state.batch.del_edge(tsid, "FOR_OBJECT", 1.0, sid);
+        return clean_attached_metas_and_accesses(
+            EntityType::DataObject, res[2].neighbors, res[3].neighbors, res[1].neighbors);
+    }
+
+    if (entity_type == "Replica") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_REPLICA", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "STORED_ON", -999999.0, 16},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Replica edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t dsid : res[0].neighbors) state.batch.del_edge(dsid, "HAS_REPLICA", 1.0, sid);
+        for (uint64_t rsid : res[1].neighbors) state.batch.del_edge(sid, "STORED_ON", 1.0, rsid);
+        return SUCCESS();
+    }
+
+    if (entity_type == "Collection") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "CHILD_OF", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "PARENT_OF", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_ROOT_COLL", -999999.0, 16},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "IN_COLLECTION", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "FOR_OBJECT", -999999.0, 1000},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Collection edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t psid : res[0].neighbors) {
+            state.batch.del_edge(sid, "CHILD_OF", 1.0, psid);
+            state.batch.del_edge(psid, "PARENT_OF", 1.0, sid);
+        }
+        for (uint64_t chsid : res[1].neighbors) {
+            state.batch.del_edge(sid, "PARENT_OF", 1.0, chsid);
+            state.batch.del_edge(chsid, "CHILD_OF", 1.0, sid);
+        }
+        for (uint64_t zsid : res[4].neighbors) state.batch.del_edge(zsid, "HAS_ROOT_COLL", 1.0, sid);
+        for (uint64_t dsid : res[5].neighbors) state.batch.del_edge(dsid, "IN_COLLECTION", 1.0, sid);
+        for (uint64_t tsid : res[6].neighbors) state.batch.del_edge(tsid, "FOR_OBJECT", 1.0, sid);
+        if (const auto cname = bv.try_get_str(0, "n"_hk); cname && !cname->empty()) {
+            state.batch.del_raw("lquota:" + detail::normalize_path(*cname));
+        }
+        return clean_attached_metas_and_accesses(
+            EntityType::Collection, res[2].neighbors, res[3].neighbors, {});
+    }
+
+    if (entity_type == "User" || entity_type == "Group") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "MEMBER_OF", -999999.0, 1000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "MEMBER_OF", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_USER", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "GRANTED_TO", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "OWNED_BY", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "LIMITS", -999999.0, 1000},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read User/Group edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t gsid : res[0].neighbors) state.batch.del_edge(sid, "MEMBER_OF", 1.0, gsid);
+        for (uint64_t msid : res[1].neighbors) state.batch.del_edge(msid, "MEMBER_OF", 1.0, sid);
+        for (uint64_t zsid : res[2].neighbors) state.batch.del_edge(zsid, "HAS_USER", 1.0, sid);
+        for (uint64_t asid : res[4].neighbors) state.batch.del_edge(asid, "GRANTED_TO", 1.0, sid);
+        for (uint64_t osid : res[5].neighbors) state.batch.del_edge(osid, "OWNED_BY", 1.0, sid);
+        for (uint64_t qsid : res[6].neighbors) state.batch.del_edge(qsid, "LIMITS", 1.0, sid);
+        const std::string hex = format_hex64(sid);
+        state.batch.del_raw("auth:pw:" + hex);
+        state.batch.del_raw("auth:tpw:" + hex);
+        return clean_attached_metas_and_accesses(EntityType::User, res[3].neighbors, {}, {});
+    }
+
+    if (entity_type == "Resource") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "CHILD_OF", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "PARENT_OF", -999999.0, 1000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_RESC", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "STORED_ON", -999999.0, 10000},
+            {morphekvg::GraphReadKind::InNeighbors, sid, "ON_RESC", -999999.0, 1000},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Resource edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t psid : res[0].neighbors) {
+            state.batch.del_edge(sid, "CHILD_OF", 1.0, psid);
+            state.batch.del_edge(psid, "PARENT_OF", 1.0, sid);
+        }
+        for (uint64_t chsid : res[1].neighbors) {
+            state.batch.del_edge(sid, "PARENT_OF", 1.0, chsid);
+            state.batch.del_edge(chsid, "CHILD_OF", 1.0, sid);
+        }
+        for (uint64_t zsid : res[2].neighbors) state.batch.del_edge(zsid, "HAS_RESC", 1.0, sid);
+        for (uint64_t rsid : res[5].neighbors) state.batch.del_edge(rsid, "STORED_ON", 1.0, sid);
+        for (uint64_t qsid : res[6].neighbors) state.batch.del_edge(qsid, "ON_RESC", 1.0, sid);
+        return clean_attached_metas_and_accesses(
+            EntityType::Resource, res[3].neighbors, res[4].neighbors, {});
+    }
+
+    if (entity_type == "Zone") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_USER", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_RESC", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_RULE", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ROOT_COLL", -999999.0, 1000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_METADATA", -999999.0, 10000},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "HAS_ACCESS", -999999.0, 10000},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Zone edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t usid : res[0].neighbors) state.batch.del_edge(sid, "HAS_USER", 1.0, usid);
+        for (uint64_t rsid : res[1].neighbors) state.batch.del_edge(sid, "HAS_RESC", 1.0, rsid);
+        for (uint64_t rlsid : res[2].neighbors) state.batch.del_edge(sid, "HAS_RULE", 1.0, rlsid);
+        for (uint64_t csid : res[3].neighbors) state.batch.del_edge(sid, "HAS_ROOT_COLL", 1.0, csid);
+        return clean_attached_metas_and_accesses(
+            EntityType::Zone, res[4].neighbors, res[5].neighbors, {});
+    }
+
+    if (entity_type == "Ticket") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "FOR_OBJECT", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "OWNED_BY", -999999.0, 16},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Ticket edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t osid : res[0].neighbors) state.batch.del_edge(sid, "FOR_OBJECT", 1.0, osid);
+        for (uint64_t usid : res[1].neighbors) state.batch.del_edge(sid, "OWNED_BY", 1.0, usid);
+        return SUCCESS();
+    }
+
+    if (entity_type == "Rule") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_RULE", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "OWNED_BY", -999999.0, 16},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Rule edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t zsid : res[0].neighbors) state.batch.del_edge(zsid, "HAS_RULE", 1.0, sid);
+        for (uint64_t usid : res[1].neighbors) state.batch.del_edge(sid, "OWNED_BY", 1.0, usid);
+        return SUCCESS();
+    }
+
+    if (entity_type == "Access") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::InNeighbors, sid, "HAS_ACCESS", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "GRANTED_TO", -999999.0, 16},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Access edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t osid : res[0].neighbors) state.batch.del_edge(osid, "HAS_ACCESS", 1.0, sid);
+        for (uint64_t usid : res[1].neighbors) state.batch.del_edge(sid, "GRANTED_TO", 1.0, usid);
+        return SUCCESS();
+    }
+
+    if (entity_type == "Quota") {
+        std::vector<morphekvg::GraphReadOp> ops = {
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "LIMITS", -999999.0, 16},
+            {morphekvg::GraphReadKind::OutNeighbors, sid, "ON_RESC", -999999.0, 16},
+        };
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read Quota edges for DML REMOVE");
+        }
+        const auto& res = *res_opt;
+        for (uint64_t usid : res[0].neighbors) state.batch.del_edge(sid, "LIMITS", 1.0, usid);
+        for (uint64_t rsid : res[1].neighbors) state.batch.del_edge(sid, "ON_RESC", 1.0, rsid);
+        return SUCCESS();
+    }
+
+    return SUCCESS();
+}
+
+std::optional<std::vector<std::pair<snowflake_id_t, morphe::Buffer>>> find_matching_dml_targets(
     CatalogStore& store,
     CatalogImpl& impl,
     const compiler::CompiledDmlPlan& plan,
@@ -295,12 +692,13 @@ std::vector<std::pair<snowflake_id_t, morphe::Buffer>> find_matching_dml_targets
         }
     };
 
-    // Fast path: check exact index condition (`id`, `n`, `s`, `alias`, or `pn + n`)
+    // Fast path: check exact index condition (`id`, `n` (+ `z` for User/Group), `s`, `pn + n`)
     bool used_exact = false;
     const auto et_opt = parse_entity_type(plan.entity_type);
     if (et_opt.has_value()) {
         std::string eq_pn;
         std::string eq_n;
+        std::string eq_z;
         for (const auto& c : plan.conditions) {
             if (c.op != "=") continue;
             if (c.property == "id") {
@@ -315,6 +713,7 @@ std::vector<std::pair<snowflake_id_t, morphe::Buffer>> find_matching_dml_targets
             }
             if (c.property == "n") eq_n = c.value;
             if (c.property == "pn") eq_pn = c.value;
+            if (c.property == "z") eq_z = c.value;
         }
         if (!used_exact && plan.entity_type == "DataObject" && !eq_pn.empty() && !eq_n.empty()) {
             if (auto raw = impl.rpc_get_raw_key(impl.local_cluster(),
@@ -326,9 +725,18 @@ std::vector<std::pair<snowflake_id_t, morphe::Buffer>> find_matching_dml_targets
             add_cand(store.resolve_id_from_index(EntityType::Collection, "path",
                                                  detail::normalize_path(eq_n)));
             used_exact = true;
+        } else if (!used_exact && (plan.entity_type == "User" || plan.entity_type == "Group")) {
+            if (!eq_n.empty()) {
+                if (eq_n.find('#') != std::string::npos) {
+                    add_cand(store.resolve_user(eq_n, ""));
+                    used_exact = true;
+                } else if (!eq_z.empty()) {
+                    add_cand(store.resolve_user(eq_n, eq_z));
+                    used_exact = true;
+                }
+            }
         } else if (!used_exact && !eq_n.empty() &&
-                   (plan.entity_type == "User" || plan.entity_type == "Group" ||
-                    plan.entity_type == "Resource" || plan.entity_type == "Zone" ||
+                   (plan.entity_type == "Resource" || plan.entity_type == "Zone" ||
                     plan.entity_type == "Token")) {
             add_cand(store.resolve_id_from_index(*et_opt, "n", eq_n));
             used_exact = true;
@@ -366,12 +774,16 @@ std::vector<std::pair<snowflake_id_t, morphe::Buffer>> find_matching_dml_targets
         for (snowflake_id_t sid : to_fetch) {
             ops.push_back({morphekvg::GraphReadKind::NodePayload, sid, "", -999999.0, 1});
         }
-        auto res = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        auto res_opt = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
+        if (!res_opt) {
+            return std::nullopt;
+        }
+        const auto& res = *res_opt;
         for (size_t i = 0; i < to_fetch.size() && i < res.size(); ++i) {
             if (res[i].found && !res[i].bytes.empty()) {
-                fetched.emplace(to_fetch[i],
-                                morphe::Buffer(reinterpret_cast<const uint8_t*>(res[i].bytes.data()),
-                                               res[i].bytes.size()));
+                if (auto mb = detail::make_validated_buffer(res[i].bytes)) {
+                    fetched.emplace(to_fetch[i], std::move(*mb));
+                }
             }
         }
     }
@@ -398,6 +810,7 @@ irods::error stage_dml_plan(CatalogStore& store,
                             const compiler::CompiledDmlPlan& plan,
                             BatchDmlState& state) {
     const std::string now = detail::now_epoch_string();
+    const std::string local_zone = impl.local_zone();
 
     if (plan.action == compiler::DmlAction::Insert) {
         morphe::Buffer buf;
@@ -495,7 +908,7 @@ irods::error stage_dml_plan(CatalogStore& store,
             }
         } else if (plan.entity_type == "User" || plan.entity_type == "Group") {
             if (!buf.view().try_get_str(0, "z"_hk).has_value()) {
-                buf.set_str(0, "z"_hk, store.get_local_zone_name());
+                buf.set_str(0, "z"_hk, local_zone);
             }
             if (const snowflake_id_t zsid = store.get_zone_id(); zsid != 0) {
                 state.batch.add_edge(zsid, "HAS_USER", 1.0, sid);
@@ -517,45 +930,112 @@ irods::error stage_dml_plan(CatalogStore& store,
                 state.batch.add_edge(target_sid, "HAS_METADATA", 1.0, sid);
                 detail::append_avu_pidx_puts(
                     state.batch, avu_property_scope(target_et), a, v, u, target_sid);
+                state.staged_meta_owners[sid].push_back(target_sid);
+                state.staged_owner_metas[target_sid].push_back(sid);
             }
         }
 
         state.batch.put_node(sid, buf);
-        index_entity_keys(state.batch, plan.entity_type, sid, buf.view(), true,
-                          store.get_local_zone_name());
+        index_entity_keys(state.batch, plan.entity_type, sid, buf.view(), true, local_zone);
         state.staged[sid] = StagedNode{sid, plan.entity_type, std::move(buf)};
         state.deleted.erase(sid);
         ++state.affected_rows;
         return SUCCESS();
     }
 
-    auto matches = find_matching_dml_targets(store, impl, plan, state);
+    auto matches_opt = find_matching_dml_targets(store, impl, plan, state);
+    if (!matches_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to locate matching targets for Dendron DML");
+    }
+    auto& matches = *matches_opt;
 
     if (plan.action == compiler::DmlAction::Update) {
         for (auto& [sid, buf] : matches) {
             const morphe::Buffer old_copy(buf.data(), buf.size());
-            index_entity_keys(state.batch, plan.entity_type, sid, old_copy.view(), false,
-                              store.get_local_zone_name());
+            index_entity_keys(state.batch, plan.entity_type, sid, old_copy.view(), false, local_zone);
 
-            for (const auto& [k, v] : plan.properties) {
-                write_dml_prop(buf, plan.entity_type, k, v);
-            }
-            for (const auto& nk : plan.null_properties) {
-                buf.set_str(0, morphe::HashedKey(nk), "");
-            }
-            buf.set_str(0, "mt"_hk, now);
+            if (plan.entity_type == "Metadata") {
+                const avu old_avu = deserialize_avu(old_copy.view());
+                avu updated = old_avu;
+                for (const auto& [k, v] : plan.properties) {
+                    if (k == "id") {
+                        if (auto iv = detail::parse_u64_dec(v)) updated.id = *iv;
+                    } else if (k == "a") {
+                        updated.attribute = v;
+                    } else if (k == "v") {
+                        updated.value = v;
+                    } else if (k == "u") {
+                        updated.units = v;
+                    } else if (k == "ct") {
+                        updated.create_ts = v;
+                    } else if (k == "mt") {
+                        updated.modify_ts = v;
+                    }
+                }
+                for (const auto& nk : plan.null_properties) {
+                    if (nk == "a") updated.attribute.clear();
+                    else if (nk == "v") updated.value.clear();
+                    else if (nk == "u") updated.units.clear();
+                    else if (nk == "ct") updated.create_ts.clear();
+                    else if (nk == "mt") updated.modify_ts.clear();
+                }
+                updated.modify_ts = now;
 
-            if (plan.entity_type == "DataObject") {
-                const auto cn = buf.view().try_get_str(0, "pn"_hk).value_or("");
-                const auto dn = buf.view().try_get_str(0, "n"_hk).value_or("");
-                if (!cn.empty() && !dn.empty()) {
-                    buf.set_str(0, "fp"_hk, detail::normalize_join_path(cn, dn));
+                // Rebuild cleanly via serialize_avu so stale `vn` is dropped when `v` becomes non-numeric
+                buf = serialize_avu(updated);
+                if (auto oid = old_copy.view().try_get_i64(0, "oid"_hk)) {
+                    buf.set_i64(0, "oid"_hk, *oid);
+                }
+                if (auto ot = old_copy.view().try_get_str(0, "ot"_hk)) {
+                    buf.set_str(0, "ot"_hk, *ot);
+                }
+
+                // Atomically update PropertyIndex for every owner of this Metadata node
+                const auto owners = gather_meta_owners(impl, state, sid);
+                std::unordered_map<snowflake_id_t, EntityType> owner_types;
+                auto terr = resolve_avu_owner_types(impl, state, owners, owner_types);
+                if (!terr.ok()) return terr;
+
+                const std::unordered_set<snowflake_id_t> excl = {sid};
+                for (snowflake_id_t osid : owners) {
+                    std::vector<avu> post_avus;
+                    auto serr = collect_surviving_sibling_avus(impl, state, osid, excl, post_avus);
+                    if (!serr.ok()) return serr;
+                    post_avus.push_back(updated);
+
+                    if (auto oit = owner_types.find(osid); oit != owner_types.end()) {
+                        const std::string scope = avu_property_scope(oit->second);
+                        detail::remove_pidx_if_unshared(state.batch, scope, osid, old_avu, post_avus);
+                        detail::append_avu_pidx_puts(
+                            state.batch, scope, updated.attribute, updated.value, updated.units, osid);
+                    } else {
+                        for (EntityType et : {EntityType::DataObject, EntityType::Collection,
+                                              EntityType::User, EntityType::Resource, EntityType::Zone}) {
+                            detail::remove_pidx_if_unshared(
+                                state.batch, avu_property_scope(et), osid, old_avu, post_avus);
+                        }
+                    }
+                }
+            } else {
+                for (const auto& [k, v] : plan.properties) {
+                    write_dml_prop(buf, plan.entity_type, k, v);
+                }
+                for (const auto& nk : plan.null_properties) {
+                    buf.set_str(0, morphe::HashedKey(nk), "");
+                }
+                buf.set_str(0, "mt"_hk, now);
+
+                if (plan.entity_type == "DataObject") {
+                    const auto cn = buf.view().try_get_str(0, "pn"_hk).value_or("");
+                    const auto dn = buf.view().try_get_str(0, "n"_hk).value_or("");
+                    if (!cn.empty() && !dn.empty()) {
+                        buf.set_str(0, "fp"_hk, detail::normalize_join_path(cn, dn));
+                    }
                 }
             }
 
             state.batch.put_node(sid, buf);
-            index_entity_keys(state.batch, plan.entity_type, sid, buf.view(), true,
-                              store.get_local_zone_name());
+            index_entity_keys(state.batch, plan.entity_type, sid, buf.view(), true, local_zone);
             state.staged[sid] = StagedNode{sid, plan.entity_type, std::move(buf)};
             ++state.affected_rows;
         }
@@ -563,23 +1043,42 @@ irods::error stage_dml_plan(CatalogStore& store,
     }
 
     if (plan.action == compiler::DmlAction::Remove) {
+        std::unordered_set<snowflake_id_t> removing_set;
+        removing_set.reserve(matches.size());
+        for (const auto& [sid, _] : matches) {
+            removing_set.insert(sid);
+        }
+
         for (auto& [sid, buf] : matches) {
             if (plan.entity_type == "Metadata") {
-                const auto a = buf.view().try_get_str(0, "a"_hk).value_or("");
-                const auto v = buf.view().try_get_str(0, "v"_hk).value_or("");
-                const auto u = buf.view().try_get_str(0, "u"_hk).value_or("");
-                const auto owners = impl.rpc_get_in_neighbors(impl.local_cluster(), sid, "HAS_METADATA");
-                for (uint64_t osid : owners) {
+                const avu old_avu = deserialize_avu(buf.view());
+                const auto owners = gather_meta_owners(impl, state, sid);
+                std::unordered_map<snowflake_id_t, EntityType> owner_types;
+                auto terr = resolve_avu_owner_types(impl, state, owners, owner_types);
+                if (!terr.ok()) return terr;
+
+                for (snowflake_id_t osid : owners) {
                     state.batch.del_edge(osid, "HAS_METADATA", 1.0, sid);
-                    for (EntityType et : {EntityType::DataObject, EntityType::Collection,
-                                          EntityType::User, EntityType::Resource}) {
-                        detail::append_avu_pidx_dels(
-                            state.batch, avu_property_scope(et), a, v, u, osid);
+                    std::vector<avu> remaining;
+                    auto serr = collect_surviving_sibling_avus(impl, state, osid, removing_set, remaining);
+                    if (!serr.ok()) return serr;
+
+                    if (auto oit = owner_types.find(osid); oit != owner_types.end()) {
+                        detail::remove_pidx_if_unshared(
+                            state.batch, avu_property_scope(oit->second), osid, old_avu, remaining);
+                    } else {
+                        for (EntityType et : {EntityType::DataObject, EntityType::Collection,
+                                              EntityType::User, EntityType::Resource, EntityType::Zone}) {
+                            detail::remove_pidx_if_unshared(
+                                state.batch, avu_property_scope(et), osid, old_avu, remaining);
+                        }
                     }
                 }
+            } else {
+                auto cerr = stage_entity_cleanup_for_remove(impl, state, plan.entity_type, sid, buf.view());
+                if (!cerr.ok()) return cerr;
             }
-            index_entity_keys(state.batch, plan.entity_type, sid, buf.view(), false,
-                              store.get_local_zone_name());
+            index_entity_keys(state.batch, plan.entity_type, sid, buf.view(), false, local_zone);
             state.batch.del_node(sid);
             state.staged.erase(sid);
             state.deleted.insert(sid);
@@ -674,200 +1173,226 @@ irods::error CatalogStore::delete_collection_subtree_batched(std::string_view co
         return ERROR(CAT_UNKNOWN_COLLECTION, "Collection not found: " + norm);
     }
 
-    // Step 1: Bulk-list all descendant collections & data objects via 1 MultiRead of 2 PrefixScans
+    static constexpr size_t kSubtreeScanLimit = 100000;
     const std::string dir_pfx = norm + "/";
-    std::vector<morphekvg::GraphReadOp> list_ops(2);
-    list_ops[0] = {morphekvg::GraphReadKind::PrefixScan, 0, "idx:Collection:path:" + dir_pfx,
-                   -999999.0, 100000};
-    list_ops[1] = {morphekvg::GraphReadKind::PrefixScan, 0, "idx:DataObject:pn:" + dir_pfx,
-                   -999999.0, 100000};
-    auto list_res = impl_->rpc_execute_multi_read(impl_->local_cluster(), list_ops);
+    size_t total_deleted_objects = 0;
+    size_t total_deleted_collections = 0;
+    bool root_deleted = false;
 
-    std::vector<snowflake_id_t> coll_sids;
-    std::unordered_set<snowflake_id_t> coll_seen;
-    coll_sids.push_back(root_coll_sid);
-    coll_seen.insert(root_coll_sid);
-    if (list_res.size() >= 1) {
+    // Loop prefix-scan waves until all descendants (even > 100k) and root are deleted!
+    while (!root_deleted) {
+        // Step 1: Bulk-list descendant collections & data objects via 1 MultiRead of 2 PrefixScans
+        std::vector<morphekvg::GraphReadOp> list_ops(2);
+        list_ops[0] = {morphekvg::GraphReadKind::PrefixScan, 0, "idx:Collection:path:" + dir_pfx,
+                       -999999.0, kSubtreeScanLimit};
+        list_ops[1] = {morphekvg::GraphReadKind::PrefixScan, 0, "idx:DataObject:pn:" + dir_pfx,
+                       -999999.0, kSubtreeScanLimit};
+        auto list_res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), list_ops);
+        if (!list_res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to list subtree entries via MultiRead");
+        }
+        const auto& list_res = *list_res_opt;
+
+        const bool more_waves = (list_res[0].kv_entries.size() >= kSubtreeScanLimit ||
+                                 list_res[1].kv_entries.size() >= kSubtreeScanLimit);
+
+        std::vector<snowflake_id_t> coll_sids;
+        std::unordered_set<snowflake_id_t> coll_seen;
+        if (!more_waves) {
+            coll_sids.push_back(root_coll_sid);
+            coll_seen.insert(root_coll_sid);
+        }
         for (const auto& [_, v] : list_res[0].kv_entries) {
-            if (auto sid = detail::parse_sid_value(v); sid && *sid != 0 && coll_seen.insert(*sid).second) {
+            if (auto sid = detail::parse_sid_value(v);
+                sid && *sid != 0 && *sid != root_coll_sid && coll_seen.insert(*sid).second) {
                 coll_sids.push_back(*sid);
             }
         }
-    }
 
-    std::vector<snowflake_id_t> data_sids;
-    std::unordered_set<snowflake_id_t> data_seen;
-    if (list_res.size() >= 2) {
+        std::vector<snowflake_id_t> data_sids;
+        std::unordered_set<snowflake_id_t> data_seen;
         data_sids.reserve(list_res[1].kv_entries.size());
         for (const auto& [_, v] : list_res[1].kv_entries) {
             if (auto sid = detail::parse_sid_value(v); sid && *sid != 0 && data_seen.insert(*sid).second) {
                 data_sids.push_back(*sid);
             }
         }
-    }
 
-    // Step 2: Bulk multi-read all payloads and outgoing/incoming edges for all collections & data objects
-    std::vector<morphekvg::GraphReadOp> phase2_ops;
-    phase2_ops.reserve(coll_sids.size() * 6 + data_sids.size() * 5);
-
-    for (snowflake_id_t csid : coll_sids) {
-        phase2_ops.push_back({morphekvg::GraphReadKind::NodePayload, csid, "", -999999.0, 1});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "CHILD_OF", -999999.0, 16});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "PARENT_OF", -999999.0, 10000});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "HAS_METADATA", -999999.0, 10000});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "HAS_ACCESS", -999999.0, 10000});
-        phase2_ops.push_back({morphekvg::GraphReadKind::InNeighbors, csid, "HAS_ROOT_COLL", -999999.0, 16});
-    }
-    for (snowflake_id_t dsid : data_sids) {
-        phase2_ops.push_back({morphekvg::GraphReadKind::NodePayload, dsid, "", -999999.0, 1});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "IN_COLLECTION", -999999.0, 16});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "HAS_REPLICA", -999999.0, 1000});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "HAS_METADATA", -999999.0, 10000});
-        phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "HAS_ACCESS", -999999.0, 10000});
-    }
-
-    auto phase2_res = impl_->rpc_execute_multi_read(impl_->local_cluster(), phase2_ops);
-
-    struct MetaRef {
-        snowflake_id_t owner_sid = 0;
-        EntityType owner_type = EntityType::DataObject;
-        snowflake_id_t meta_sid = 0;
-    };
-    struct AccessRef {
-        snowflake_id_t owner_sid = 0;
-        snowflake_id_t acc_sid = 0;
-    };
-    struct ReplicaRef {
-        snowflake_id_t data_sid = 0;
-        snowflake_id_t repl_sid = 0;
-    };
-
-    std::vector<MetaRef> all_metas;
-    std::vector<AccessRef> all_accesses;
-    std::vector<ReplicaRef> all_replicas;
-
-    // Collect secondary refs from Step 2
-    for (size_t i = 0; i < coll_sids.size(); ++i) {
-        const size_t base = i * 6;
-        if (base + 5 >= phase2_res.size()) break;
-        for (uint64_t msid : phase2_res[base + 3].neighbors) {
-            all_metas.push_back({coll_sids[i], EntityType::Collection, msid});
+        if (coll_sids.empty() && data_sids.empty()) {
+            if (more_waves) {
+                return ERROR(SYS_LIBRARY_ERROR, "Subtree delete made no progress on prefix scan wave");
+            }
+            break;
         }
-        for (uint64_t asid : phase2_res[base + 4].neighbors) {
-            all_accesses.push_back({coll_sids[i], asid});
-        }
-    }
-    const size_t data_base_ofs = coll_sids.size() * 6;
-    for (size_t i = 0; i < data_sids.size(); ++i) {
-        const size_t base = data_base_ofs + i * 5;
-        if (base + 4 >= phase2_res.size()) break;
-        for (uint64_t rsid : phase2_res[base + 2].neighbors) {
-            all_replicas.push_back({data_sids[i], rsid});
-        }
-        for (uint64_t msid : phase2_res[base + 3].neighbors) {
-            all_metas.push_back({data_sids[i], EntityType::DataObject, msid});
-        }
-        for (uint64_t asid : phase2_res[base + 4].neighbors) {
-            all_accesses.push_back({data_sids[i], asid});
-        }
-    }
 
-    // Step 3: Bulk multi-read Replica STORED_ON edges, Metadata payloads (for PropertyIndex!), and Access GRANTED_TO edges
-    std::vector<morphekvg::GraphReadOp> phase3_ops;
-    phase3_ops.reserve(all_replicas.size() + all_metas.size() + all_accesses.size());
-    for (const auto& rr : all_replicas) {
-        phase3_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, rr.repl_sid, "STORED_ON", -999999.0, 16});
-    }
-    for (const auto& mr : all_metas) {
-        phase3_ops.push_back({morphekvg::GraphReadKind::NodePayload, mr.meta_sid, "", -999999.0, 1});
-    }
-    for (const auto& ar : all_accesses) {
-        phase3_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, ar.acc_sid, "GRANTED_TO", -999999.0, 16});
-    }
-    auto phase3_res = impl_->rpc_execute_multi_read(impl_->local_cluster(), phase3_ops);
+        // Step 2: Bulk multi-read all payloads and incident edges (including Ticket FOR_OBJECT!)
+        std::vector<morphekvg::GraphReadOp> phase2_ops;
+        phase2_ops.reserve(coll_sids.size() * 7 + data_sids.size() * 6);
 
-    // Step 4: Chunked atomic MutationBatch deletions (512 ops/batch)
-    morphekvg::MutationBatch batch;
-    auto maybe_flush = [&]() -> bool {
-        return impl_->flush_if_chunk_full(batch, detail::kMutationBatchChunkSize);
-    };
+        for (snowflake_id_t csid : coll_sids) {
+            phase2_ops.push_back({morphekvg::GraphReadKind::NodePayload, csid, "", -999999.0, 1});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "CHILD_OF", -999999.0, 16});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "PARENT_OF", -999999.0, 10000});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "HAS_METADATA", -999999.0, 10000});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, csid, "HAS_ACCESS", -999999.0, 10000});
+            phase2_ops.push_back({morphekvg::GraphReadKind::InNeighbors, csid, "HAS_ROOT_COLL", -999999.0, 16});
+            phase2_ops.push_back({morphekvg::GraphReadKind::InNeighbors, csid, "FOR_OBJECT", -999999.0, 1000});
+        }
+        for (snowflake_id_t dsid : data_sids) {
+            phase2_ops.push_back({morphekvg::GraphReadKind::NodePayload, dsid, "", -999999.0, 1});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "IN_COLLECTION", -999999.0, 16});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "HAS_REPLICA", -999999.0, 1000});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "HAS_METADATA", -999999.0, 10000});
+            phase2_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, dsid, "HAS_ACCESS", -999999.0, 10000});
+            phase2_ops.push_back({morphekvg::GraphReadKind::InNeighbors, dsid, "FOR_OBJECT", -999999.0, 1000});
+        }
 
-    // 4a. Replicas
-    size_t p3_idx = 0;
-    for (const auto& rr : all_replicas) {
-        batch.del_edge(rr.data_sid, "HAS_REPLICA", 1.0, rr.repl_sid);
-        if (p3_idx < phase3_res.size()) {
+        auto phase2_res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), phase2_ops);
+        if (!phase2_res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read subtree payloads/edges via MultiRead");
+        }
+        const auto& phase2_res = *phase2_res_opt;
+
+        struct MetaRef {
+            snowflake_id_t owner_sid = 0;
+            EntityType owner_type = EntityType::DataObject;
+            snowflake_id_t meta_sid = 0;
+        };
+        struct AccessRef {
+            snowflake_id_t owner_sid = 0;
+            snowflake_id_t acc_sid = 0;
+        };
+        struct ReplicaRef {
+            snowflake_id_t data_sid = 0;
+            snowflake_id_t repl_sid = 0;
+        };
+
+        std::vector<MetaRef> all_metas;
+        std::vector<AccessRef> all_accesses;
+        std::vector<ReplicaRef> all_replicas;
+
+        for (size_t i = 0; i < coll_sids.size(); ++i) {
+            const size_t base = i * 7;
+            for (uint64_t msid : phase2_res[base + 3].neighbors) {
+                all_metas.push_back({coll_sids[i], EntityType::Collection, msid});
+            }
+            for (uint64_t asid : phase2_res[base + 4].neighbors) {
+                all_accesses.push_back({coll_sids[i], asid});
+            }
+        }
+        const size_t data_base_ofs = coll_sids.size() * 7;
+        for (size_t i = 0; i < data_sids.size(); ++i) {
+            const size_t base = data_base_ofs + i * 6;
+            for (uint64_t rsid : phase2_res[base + 2].neighbors) {
+                all_replicas.push_back({data_sids[i], rsid});
+            }
+            for (uint64_t msid : phase2_res[base + 3].neighbors) {
+                all_metas.push_back({data_sids[i], EntityType::DataObject, msid});
+            }
+            for (uint64_t asid : phase2_res[base + 4].neighbors) {
+                all_accesses.push_back({data_sids[i], asid});
+            }
+        }
+
+        // Step 3: Bulk multi-read Replica STORED_ON, Metadata payloads, and Access GRANTED_TO
+        std::vector<morphekvg::GraphReadOp> phase3_ops;
+        phase3_ops.reserve(all_replicas.size() + all_metas.size() + all_accesses.size());
+        for (const auto& rr : all_replicas) {
+            phase3_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, rr.repl_sid, "STORED_ON", -999999.0, 16});
+        }
+        for (const auto& mr : all_metas) {
+            phase3_ops.push_back({morphekvg::GraphReadKind::NodePayload, mr.meta_sid, "", -999999.0, 1});
+        }
+        for (const auto& ar : all_accesses) {
+            phase3_ops.push_back({morphekvg::GraphReadKind::OutNeighbors, ar.acc_sid, "GRANTED_TO", -999999.0, 16});
+        }
+        std::vector<morphekvg::GraphReadResult> phase3_res;
+        if (!phase3_ops.empty()) {
+            auto phase3_res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), phase3_ops);
+            if (!phase3_res_opt) {
+                return ERROR(SYS_LIBRARY_ERROR, "Failed to read subtree secondary entities via MultiRead");
+            }
+            phase3_res = std::move(*phase3_res_opt);
+        }
+
+        // Step 4: Chunked atomic MutationBatch deletions (512 ops/batch)
+        morphekvg::MutationBatch batch;
+        auto maybe_flush = [&]() -> bool {
+            return impl_->flush_if_chunk_full(batch, detail::kMutationBatchChunkSize);
+        };
+
+        // 4a. Replicas
+        size_t p3_idx = 0;
+        for (const auto& rr : all_replicas) {
+            batch.del_edge(rr.data_sid, "HAS_REPLICA", 1.0, rr.repl_sid);
             for (uint64_t resc_sid : phase3_res[p3_idx].neighbors) {
                 batch.del_edge(rr.repl_sid, "STORED_ON", 1.0, resc_sid);
             }
+            batch.del_node(rr.repl_sid);
+            batch.del_raw(index_key_type_entry(EntityType::Replica, rr.repl_sid));
+            ++p3_idx;
+            if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing replica delete batch");
         }
-        batch.del_node(rr.repl_sid);
-        batch.del_raw(index_key_type_entry(EntityType::Replica, rr.repl_sid));
-        ++p3_idx;
-        if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing replica delete batch");
-    }
 
-    // 4b. Metadata nodes + secondary indexes + PropertyIndex keys
-    for (const auto& mr : all_metas) {
-        batch.del_edge(mr.owner_sid, "HAS_METADATA", 1.0, mr.meta_sid);
-        batch.del_node(mr.meta_sid);
-        batch.del_raw(index_key_type_entry(EntityType::Metadata, mr.meta_sid));
-        if (p3_idx < phase3_res.size() && phase3_res[p3_idx].found && !phase3_res[p3_idx].bytes.empty()) {
-            morphe::Buffer mb(reinterpret_cast<const uint8_t*>(phase3_res[p3_idx].bytes.data()),
-                              phase3_res[p3_idx].bytes.size());
-            const avu a = deserialize_avu(mb.view());
-            if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
-            batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, mr.meta_sid));
-            detail::append_avu_pidx_dels(
-                batch, avu_property_scope(mr.owner_type), a.attribute, a.value, a.units, mr.owner_sid);
+        // 4b. Metadata nodes + secondary indexes + PropertyIndex keys
+        for (const auto& mr : all_metas) {
+            batch.del_edge(mr.owner_sid, "HAS_METADATA", 1.0, mr.meta_sid);
+            batch.del_node(mr.meta_sid);
+            batch.del_raw(index_key_type_entry(EntityType::Metadata, mr.meta_sid));
+            if (phase3_res[p3_idx].found && !phase3_res[p3_idx].bytes.empty()) {
+                if (auto mb = detail::make_validated_buffer(phase3_res[p3_idx].bytes)) {
+                    const avu a = deserialize_avu(mb->view());
+                    if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
+                    batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, mr.meta_sid));
+                    detail::append_avu_pidx_dels(
+                        batch, avu_property_scope(mr.owner_type), a.attribute, a.value, a.units, mr.owner_sid);
+                }
+            }
+            ++p3_idx;
+            if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing metadata delete batch");
         }
-        ++p3_idx;
-        if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing metadata delete batch");
-    }
 
-    // 4c. Access nodes + edges
-    for (const auto& ar : all_accesses) {
-        batch.del_edge(ar.owner_sid, "HAS_ACCESS", 1.0, ar.acc_sid);
-        if (p3_idx < phase3_res.size()) {
+        // 4c. Access nodes + edges
+        for (const auto& ar : all_accesses) {
+            batch.del_edge(ar.owner_sid, "HAS_ACCESS", 1.0, ar.acc_sid);
             for (uint64_t usid : phase3_res[p3_idx].neighbors) {
                 batch.del_edge(ar.acc_sid, "GRANTED_TO", 1.0, usid);
             }
+            batch.del_node(ar.acc_sid);
+            batch.del_raw(index_key_type_entry(EntityType::Access, ar.acc_sid));
+            ++p3_idx;
+            if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing access delete batch");
         }
-        batch.del_node(ar.acc_sid);
-        batch.del_raw(index_key_type_entry(EntityType::Access, ar.acc_sid));
-        ++p3_idx;
-        if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing access delete batch");
-    }
 
-    // 4d. DataObjects
-    for (size_t i = 0; i < data_sids.size(); ++i) {
-        const size_t base = data_base_ofs + i * 5;
-        const snowflake_id_t dsid = data_sids[i];
-        if (base + 1 < phase2_res.size()) {
+        // 4d. DataObjects + Ticket FOR_OBJECT edges
+        for (size_t i = 0; i < data_sids.size(); ++i) {
+            const size_t base = data_base_ofs + i * 6;
+            const snowflake_id_t dsid = data_sids[i];
             for (uint64_t csid : phase2_res[base + 1].neighbors) {
                 batch.del_edge(dsid, "IN_COLLECTION", 1.0, csid);
             }
-        }
-        if (base < phase2_res.size() && phase2_res[base].found && !phase2_res[base].bytes.empty()) {
-            morphe::Buffer db(reinterpret_cast<const uint8_t*>(phase2_res[base].bytes.data()),
-                              phase2_res[base].bytes.size());
-            const data_object d = deserialize_data_object(db.view());
-            if (d.id != 0) batch.del_raw(index_key_id(EntityType::DataObject, d.id));
-            if (!d.coll_name.empty() && !d.name.empty()) {
-                batch.del_raw(index_key_data_path(d.coll_name, d.name));
-                batch.del_raw(index_key_data_parent_name(d.coll_name, d.name));
+            for (uint64_t tsid : phase2_res[base + 5].neighbors) {
+                batch.del_edge(tsid, "FOR_OBJECT", 1.0, dsid);
             }
+            if (phase2_res[base].found && !phase2_res[base].bytes.empty()) {
+                if (auto db = detail::make_validated_buffer(phase2_res[base].bytes)) {
+                    const data_object d = deserialize_data_object(db->view());
+                    if (d.id != 0) batch.del_raw(index_key_id(EntityType::DataObject, d.id));
+                    if (!d.coll_name.empty() && !d.name.empty()) {
+                        batch.del_raw(index_key_data_path(d.coll_name, d.name));
+                        batch.del_raw(index_key_data_parent_name(d.coll_name, d.name));
+                    }
+                }
+            }
+            batch.del_node(dsid);
+            batch.del_raw(index_key_type_entry(EntityType::DataObject, dsid));
+            if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing data object delete batch");
         }
-        batch.del_node(dsid);
-        batch.del_raw(index_key_type_entry(EntityType::DataObject, dsid));
-        if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing data object delete batch");
-    }
 
-    // 4e. Collections
-    for (size_t i = 0; i < coll_sids.size(); ++i) {
-        const size_t base = i * 6;
-        const snowflake_id_t csid = coll_sids[i];
-        if (base + 5 < phase2_res.size()) {
+        // 4e. Collections + Ticket FOR_OBJECT edges + lquota raw keys
+        for (size_t i = 0; i < coll_sids.size(); ++i) {
+            const size_t base = i * 7;
+            const snowflake_id_t csid = coll_sids[i];
             for (uint64_t psid : phase2_res[base + 1].neighbors) {
                 batch.del_edge(csid, "CHILD_OF", 1.0, psid);
                 batch.del_edge(psid, "PARENT_OF", 1.0, csid);
@@ -879,33 +1404,43 @@ irods::error CatalogStore::delete_collection_subtree_batched(std::string_view co
             for (uint64_t zsid : phase2_res[base + 5].neighbors) {
                 batch.del_edge(zsid, "HAS_ROOT_COLL", 1.0, csid);
             }
-        }
-        if (base < phase2_res.size() && phase2_res[base].found && !phase2_res[base].bytes.empty()) {
-            morphe::Buffer cb(reinterpret_cast<const uint8_t*>(phase2_res[base].bytes.data()),
-                              phase2_res[base].bytes.size());
-            const collection c = deserialize_collection(cb.view());
-            if (c.id != 0) batch.del_raw(index_key_id(EntityType::Collection, c.id));
-            if (!c.name.empty()) {
-                batch.del_raw(index_key_name(EntityType::Collection, c.name));
-                batch.del_raw(index_key_coll_path(c.name));
-                if (c.name != "/") {
-                    const auto [p, leaf] = detail::split_parent_and_leaf(c.name);
-                    batch.del_raw(detail::index_key_coll_parent_name(p, leaf));
+            for (uint64_t tsid : phase2_res[base + 6].neighbors) {
+                batch.del_edge(tsid, "FOR_OBJECT", 1.0, csid);
+            }
+            if (phase2_res[base].found && !phase2_res[base].bytes.empty()) {
+                if (auto cb = detail::make_validated_buffer(phase2_res[base].bytes)) {
+                    const collection c = deserialize_collection(cb->view());
+                    if (c.id != 0) batch.del_raw(index_key_id(EntityType::Collection, c.id));
+                    if (!c.name.empty()) {
+                        batch.del_raw(index_key_name(EntityType::Collection, c.name));
+                        batch.del_raw(index_key_coll_path(c.name));
+                        batch.del_raw("lquota:" + detail::normalize_path(c.name));
+                        if (c.name != "/") {
+                            const auto [p, leaf] = detail::split_parent_and_leaf(c.name);
+                            batch.del_raw(detail::index_key_coll_parent_name(p, leaf));
+                        }
+                    }
                 }
             }
+            batch.del_node(csid);
+            batch.del_raw(index_key_type_entry(EntityType::Collection, csid));
+            if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing collection delete batch");
         }
-        batch.del_node(csid);
-        batch.del_raw(index_key_type_entry(EntityType::Collection, csid));
-        if (!maybe_flush()) return ERROR(SYS_LIBRARY_ERROR, "Failed flushing collection delete batch");
+
+        if (!impl_->commit_batch(batch)) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed committing subtree delete batch");
+        }
+
+        total_deleted_objects += data_sids.size();
+        total_deleted_collections += coll_sids.size();
+        if (!more_waves) {
+            root_deleted = true;
+        }
     }
 
-    if (!impl_->commit_batch(batch)) {
-        return ERROR(SYS_LIBRARY_ERROR, "Failed committing final subtree delete batch");
-    }
     CatalogStore::bump_write_generation();
-
-    if (out_deleted_objects) *out_deleted_objects = data_sids.size();
-    if (out_deleted_collections) *out_deleted_collections = coll_sids.size();
+    if (out_deleted_objects) *out_deleted_objects = total_deleted_objects;
+    if (out_deleted_collections) *out_deleted_collections = total_deleted_collections;
     return SUCCESS();
 }
 

@@ -200,6 +200,7 @@ void CatalogStore::disconnect() {
     if (impl_) {
         impl_->connected.store(false, std::memory_order_release);
     }
+    bump_write_generation();
     reset_caches();
 }
 
@@ -223,6 +224,7 @@ void CatalogStore::bump_write_generation() noexcept {
 }
 
 void CatalogStore::reset_caches() {
+    bump_write_generation();
     detail::tl_caches_clear();
 }
 
@@ -236,8 +238,8 @@ void CatalogStore::reset_rpc_count() noexcept {
     }
 }
 
-const std::string& CatalogStore::get_local_zone_name() const noexcept {
-    return impl_->cfg.local_zone_name;
+std::string CatalogStore::get_local_zone_name() const {
+    return impl_->local_zone();
 }
 
 uint16_t CatalogStore::get_cluster_id() const noexcept {
@@ -266,8 +268,8 @@ irods::error CatalogStore::get_next_sequence_value(std::string_view seq_name, ui
         key.append("seq:");
         key.append(seq_name);
         const int64_t v = impl_->rpc_atomic_incr(impl_->local_cluster(), key, 1);
-        if (v < 0) {
-            return ERROR(SYS_LIBRARY_ERROR, "Negative sequence value returned");
+        if (v <= 0) {
+            return ERROR(SYS_LIBRARY_ERROR, "Non-positive sequence value returned");
         }
         out_val = static_cast<uint64_t>(v);
         return SUCCESS();
@@ -291,7 +293,7 @@ irods::error CatalogStore::get_catalog_version(int& out_version) {
 }
 
 irods::error CatalogStore::initialize_catalog() {
-    const std::string& zname = impl_->cfg.local_zone_name;
+    const std::string zname = impl_->local_zone();
     const std::string& admin = impl_->cfg.admin_user;
     const std::string ts = detail::now_epoch_string();
 
@@ -445,11 +447,14 @@ irods::error CatalogStore::resolve_path(std::string_view path,
         return ERROR(CAT_INVALID_ARGUMENT, "Path cannot be empty");
     }
     const std::string norm = detail::normalize_path(path);
-    const uint64_t gen = get_write_generation();
-    if (auto cached = detail::tl_path_cache_get(impl_->instance_id, impl_->local_cluster(), gen, norm)) {
-        out_sid = cached->sid;
-        out_type = cached->type;
-        return SUCCESS();
+    const bool use_cache = impl_->cfg.enable_local_cache;
+    const uint64_t gen = use_cache ? get_write_generation() : 0;
+    if (use_cache) {
+        if (auto cached = detail::tl_path_cache_get(impl_->instance_id, impl_->local_cluster(), gen, norm)) {
+            out_sid = cached->sid;
+            out_type = cached->type;
+            return SUCCESS();
+        }
     }
 
     // Batch lookup both Collection path and DataObject path in 1 MultiRead RPC!
@@ -470,13 +475,19 @@ irods::error CatalogStore::resolve_path(std::string_view path,
         ops.push_back(std::move(op));
     }
 
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to resolve path via MultiRead: " + norm);
+    }
+    const auto& res = *res_opt;
     if (!res.empty() && res[0].found) {
         if (auto sid = detail::parse_sid_value(res[0].bytes); sid && *sid != 0) {
             out_sid = *sid;
             out_type = EntityType::Collection;
-            detail::tl_path_cache_put(impl_->instance_id, impl_->local_cluster(), gen, norm,
-                                      detail::PathCacheEntry{out_sid, out_type});
+            if (use_cache) {
+                detail::tl_path_cache_put(impl_->instance_id, impl_->local_cluster(), gen, norm,
+                                          detail::PathCacheEntry{out_sid, out_type});
+            }
             return SUCCESS();
         }
     }
@@ -484,8 +495,10 @@ irods::error CatalogStore::resolve_path(std::string_view path,
         if (auto sid = detail::parse_sid_value(res[1].bytes); sid && *sid != 0) {
             out_sid = *sid;
             out_type = EntityType::DataObject;
-            detail::tl_path_cache_put(impl_->instance_id, impl_->local_cluster(), gen, norm,
-                                      detail::PathCacheEntry{out_sid, out_type});
+            if (use_cache) {
+                detail::tl_path_cache_put(impl_->instance_id, impl_->local_cluster(), gen, norm,
+                                          detail::PathCacheEntry{out_sid, out_type});
+            }
             return SUCCESS();
         }
     }
@@ -548,7 +561,8 @@ snowflake_id_t CatalogStore::resolve_target_entity_sid(std::string_view type,
 }
 
 snowflake_id_t CatalogStore::get_zone_id(std::string_view zname) {
-    const std::string_view eff = zname.empty() ? std::string_view(impl_->cfg.local_zone_name) : zname;
+    const std::string local_z = impl_->local_zone();
+    const std::string_view eff = zname.empty() ? std::string_view(local_z) : zname;
     return resolve_id_from_index(EntityType::Zone, "n", eff);
 }
 

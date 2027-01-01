@@ -278,7 +278,7 @@ TEST_F(DendronPushdownTest, Z3UnsatShortCircuitsWithZeroRpcs) {
 }
 #endif
 
-TEST_F(DendronPushdownTest, NonAdminAclFilteringAndQueryCacheInvalidation) {
+TEST_F(DendronPushdownTest, NonAdminAclFilteringAggregatesDistinctAndRemoteAdmin) {
     user viewer;
     viewer.name = "viewer";
     viewer.zone = "tempZone";
@@ -286,36 +286,252 @@ TEST_F(DendronPushdownTest, NonAdminAclFilteringAndQueryCacheInvalidation) {
     user_id_t viewer_id = 0;
     ASSERT_TRUE(store_->register_user(viewer, viewer_id).ok());
 
-    // Grant viewer read_object ONLY on alpha.txt and delta.txt
+    // Register a remote rodsadmin — must NEVER bypass local ACLs!
+    zone rz;
+    rz.name = "remoteZone";
+    rz.type = "remote";
+    ASSERT_TRUE(store_->register_zone(rz).ok());
+
+    user remote_admin;
+    remote_admin.name = "radm";
+    remote_admin.zone = "remoteZone";
+    remote_admin.type = "rodsadmin";
+    user_id_t remote_admin_id = 0;
+    ASSERT_TRUE(store_->register_user(remote_admin, remote_admin_id).ok());
+
+    // Add duplicate-named objects across 3 collections to verify DISTINCT + ACL + pagination
+    collection cc;
+    cc.name = "/tempZone/home/rods/grpC";
+    cc.owner_name = "rods";
+    coll_id_t coll_c_id = 0;
+    ASSERT_TRUE(store_->register_collection(cc, coll_c_id).ok());
+
+    auto add_dup = [&](const std::string& coll, int64_t sz) {
+        data_object d;
+        d.name = "dup.txt";
+        d.coll_name = coll;
+        d.owner_name = "rods";
+        d.size = static_cast<uint64_t>(sz);
+        replica r;
+        r.replica_number = 0;
+        r.resource_id = resc1_id_;
+        r.physical_path = "/vault/" + coll + "/dup.txt";
+        r.resc_hier = "fastResc";
+        r.size = sz;
+        r.status = "1";
+        data_id_t did = 0;
+        ASSERT_TRUE(store_->register_data_object(d, did, &r).ok());
+    };
+    add_dup("/tempZone/home/rods/grpA", 50);  // allowed
+    add_dup("/tempZone/home/rods/grpB", 999); // denied
+    add_dup("/tempZone/home/rods/grpC", 150); // allowed
+
+    // Grant viewer read_object ONLY on grpA/alpha.txt (100), grpA/dup.txt (50), grpC/dup.txt (150),
+    // and grpB/delta.txt (500)
     ASSERT_TRUE(store_->set_access("viewer", "tempZone", "/tempZone/home/rods/grpA/alpha.txt", "read_object", false).ok());
+    ASSERT_TRUE(store_->set_access("viewer", "tempZone", "/tempZone/home/rods/grpA/dup.txt", "read_object", false).ok());
+    ASSERT_TRUE(store_->set_access("viewer", "tempZone", "/tempZone/home/rods/grpC/dup.txt", "read_object", false).ok());
     ASSERT_TRUE(store_->set_access("viewer", "tempZone", "/tempZone/home/rods/grpB/delta.txt", "read_object", false).ok());
+
+    // 1. Empty user_name with admin_mode=false MUST fail closed
+    {
+        gq2::options empty_opts{};
+        empty_opts.admin_mode = false;
+        empty_opts.user_name = "";
+        empty_opts.user_zone = "tempZone";
+
+        auto ast = b::select({"DATA_NAME"}).build_dendron();
+        ResultSet rs;
+        auto err = store_->execute_dendron_query_to_resultset(ast, rs, &empty_opts);
+        EXPECT_FALSE(err.ok());
+        EXPECT_EQ(err.code(), CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    }
 
     gq2::options user_opts{};
     user_opts.admin_mode = false;
     user_opts.user_name = "viewer";
     user_opts.user_zone = "tempZone";
 
-    auto ast = b::select({"DATA_NAME"})
-                   .order_by("DATA_NAME", true)
-                   .build_dendron();
+    // 2. Non-admin SELECT DISTINCT DATA_NAME with ORDER BY + OFFSET/LIMIT:
+    //    Permitted names: alpha.txt, delta.txt, dup.txt (x2) -> distinct: [alpha.txt, delta.txt, dup.txt]
+    {
+        auto dist_ast = b::select({"DATA_NAME"})
+                            .distinct(true)
+                            .order_by("DATA_NAME", true)
+                            .build_dendron();
+        ResultSet rs;
+        ASSERT_TRUE(store_->execute_dendron_query_to_resultset(dist_ast, rs, &user_opts).ok());
+        ASSERT_EQ(rs.row_count(), 3u);
+        EXPECT_EQ(rs.get_field(0, 0), "alpha.txt");
+        EXPECT_EQ(rs.get_field(1, 0), "delta.txt");
+        EXPECT_EQ(rs.get_field(2, 0), "dup.txt");
 
-    ResultSet rs;
-    ASSERT_TRUE(store_->execute_dendron_query_to_resultset(ast, rs, &user_opts).ok());
-    ASSERT_EQ(rs.row_count(), 2u);
-    EXPECT_EQ(rs.get_field(0, 0), "alpha.txt");
-    EXPECT_EQ(rs.get_field(1, 0), "delta.txt");
+        // Pagination over DISTINCT permitted rows: LIMIT 2 OFFSET 1 -> [delta.txt, dup.txt]
+        auto page_ast = b::select({"DATA_NAME"})
+                            .distinct(true)
+                            .order_by("DATA_NAME", true)
+                            .limit(2u, 1u)
+                            .build_dendron();
+        ASSERT_TRUE(store_->execute_dendron_query_to_resultset(page_ast, rs, &user_opts).ok());
+        ASSERT_EQ(rs.row_count(), 2u);
+        EXPECT_EQ(rs.get_field(0, 0), "delta.txt");
+        EXPECT_EQ(rs.get_field(1, 0), "dup.txt");
+    }
 
-    // Repeated identical query hits thread-local cache (0 RPCs)
-    store_->reset_rpc_count();
-    ASSERT_TRUE(store_->execute_dendron_query_to_resultset(ast, rs, &user_opts).ok());
-    EXPECT_EQ(store_->rpc_count(), 0u);
-    ASSERT_EQ(rs.row_count(), 2u);
+    // 3. Non-admin ungrouped COUNT & SUM: must count/sum ONLY the 4 permitted rows (100+50+150+500 = 800)!
+    {
+        auto agg_ast = b::select(b::count("DATA_NAME"))
+                           .project(b::sum("DATA_SIZE"))
+                           .build_dendron();
+        ResultSet rs;
+        ASSERT_TRUE(store_->execute_dendron_query_to_resultset(agg_ast, rs, &user_opts).ok());
+        ASSERT_EQ(rs.row_count(), 1u);
+        EXPECT_EQ(rs.get_field(0, 0), "4");
+        EXPECT_EQ(rs.get_field(0, 1), "800");
+    }
 
-    // Granting another file bumps write_generation and invalidates query cache automatically
-    ASSERT_TRUE(store_->set_access("viewer", "tempZone", "/tempZone/home/rods/grpB/zeta.txt", "read_object", false).ok());
-    ASSERT_TRUE(store_->execute_dendron_query_to_resultset(ast, rs, &user_opts).ok());
-    ASSERT_EQ(rs.row_count(), 3u);
-    EXPECT_EQ(rs.get_field(2, 0), "zeta.txt");
+    // 4. Non-admin GROUP BY COLL_NAME with COUNT, SUM, MIN, MAX:
+    //    grpA: 2 objs (100, 50) -> count=2, sum=150, min=50, max=100
+    //    grpB: 1 obj  (500)     -> count=1, sum=500, min=500, max=500
+    //    grpC: 1 obj  (150)     -> count=1, sum=150, min=150, max=150
+    {
+        auto grp_ast = b::select({"COLL_NAME"})
+                           .project(b::count("DATA_NAME"))
+                           .project(b::sum("DATA_SIZE"))
+                           .project(b::min("DATA_SIZE"))
+                           .project(b::max("DATA_SIZE"))
+                           .group_by({"COLL_NAME"})
+                           .order_by("COLL_NAME", true)
+                           .build_dendron();
+        ResultSet rs;
+        ASSERT_TRUE(store_->execute_dendron_query_to_resultset(grp_ast, rs, &user_opts).ok());
+        ASSERT_EQ(rs.row_count(), 3u);
+
+        EXPECT_EQ(rs.get_field(0, 0), "/tempZone/home/rods/grpA");
+        EXPECT_EQ(rs.get_field(0, 1), "2");
+        EXPECT_EQ(rs.get_field(0, 2), "150");
+        EXPECT_EQ(rs.get_field(0, 3), "50");
+        EXPECT_EQ(rs.get_field(0, 4), "100");
+
+        EXPECT_EQ(rs.get_field(1, 0), "/tempZone/home/rods/grpB");
+        EXPECT_EQ(rs.get_field(1, 1), "1");
+        EXPECT_EQ(rs.get_field(1, 2), "500");
+        EXPECT_EQ(rs.get_field(1, 3), "500");
+        EXPECT_EQ(rs.get_field(1, 4), "500");
+
+        EXPECT_EQ(rs.get_field(2, 0), "/tempZone/home/rods/grpC");
+        EXPECT_EQ(rs.get_field(2, 1), "1");
+        EXPECT_EQ(rs.get_field(2, 2), "150");
+    }
+
+    // 5. Remote rodsadmin MUST NOT bypass local ACL checks or Dendron queries!
+    {
+        const snowflake_id_t radm_sid = store_->resolve_user("radm", "remoteZone");
+        ASSERT_NE(radm_sid, 0u);
+        snowflake_id_t alpha_sid = 0;
+        EntityType alpha_et = EntityType::Collection;
+        ASSERT_TRUE(store_->resolve_path("/tempZone/home/rods/grpA/alpha.txt", alpha_sid, alpha_et).ok());
+
+        bool allowed = true;
+        ASSERT_TRUE(store_->check_permission(radm_sid, alpha_sid, "read_object", allowed).ok());
+        EXPECT_FALSE(allowed) << "Remote rodsadmin must not bypass local ACLs";
+
+        gq2::options radm_opts{};
+        radm_opts.admin_mode = false;
+        radm_opts.user_name = "radm";
+        radm_opts.user_zone = "remoteZone";
+
+        auto ast = b::select({"DATA_NAME"}).order_by("DATA_NAME", true).build_dendron();
+        ResultSet rs;
+        ASSERT_TRUE(store_->execute_dendron_query_to_resultset(ast, rs, &radm_opts).ok());
+        EXPECT_EQ(rs.row_count(), 0u);
+
+        // Explicitly granting access to remote admin allows ONLY that object
+        ASSERT_TRUE(store_->set_access("radm", "remoteZone", "/tempZone/home/rods/grpA/alpha.txt", "read_object", false).ok());
+        ASSERT_TRUE(store_->check_permission(radm_sid, alpha_sid, "read_object", allowed).ok());
+        EXPECT_TRUE(allowed);
+
+        ASSERT_TRUE(store_->execute_dendron_query_to_resultset(ast, rs, &radm_opts).ok());
+        ASSERT_EQ(rs.row_count(), 1u);
+        EXPECT_EQ(rs.get_field(0, 0), "alpha.txt");
+    }
+}
+
+TEST_F(DendronPushdownTest, CrossStoreVisibilityAndImmediateAclRevocation) {
+    user viewer;
+    viewer.name = "xviewer";
+    viewer.zone = "tempZone";
+    viewer.type = "rodsuser";
+    user_id_t vid = 0;
+    ASSERT_TRUE(store_->register_user(viewer, vid).ok());
+    ASSERT_TRUE(store_->set_access("xviewer", "tempZone", "/tempZone/home/rods/grpA/alpha.txt", "read_object", false).ok());
+    ASSERT_TRUE(store_->set_access("xviewer", "tempZone", "/tempZone/home/rods/grpB/delta.txt", "read_object", false).ok());
+
+    // Open a completely independent second CatalogStore connected to the same server
+    CatalogConfig cfg_b;
+    cfg_b.endpoints = {server().endpoint()};
+    cfg_b.local_cluster_id = static_cast<uint16_t>(cluster_id());
+    cfg_b.local_zone_name = "tempZone";
+    CatalogStore store_b(std::move(cfg_b));
+    ASSERT_TRUE(store_b.connect().ok());
+
+    gq2::options viewer_opts{};
+    viewer_opts.admin_mode = false;
+    viewer_opts.user_name = "xviewer";
+    viewer_opts.user_zone = "tempZone";
+
+    auto data_ast = b::select({"DATA_NAME", "DATA_COMMENTS"})
+                        .order_by("DATA_NAME", true)
+                        .build_dendron();
+
+    // Store A sees alpha.txt ("important") and delta.txt ("important")
+    ResultSet rs_a;
+    ASSERT_TRUE(store_->execute_dendron_query_to_resultset(data_ast, rs_a, &viewer_opts).ok());
+    ASSERT_EQ(rs_a.row_count(), 2u);
+    EXPECT_EQ(rs_a.get_field(0, 0), "alpha.txt");
+    EXPECT_EQ(rs_a.get_field(0, 1), "important");
+
+    // Store B mutates delta.txt comments AND revokes xviewer's ACL on alpha.txt
+    auto upd_ast = b::update("R_DATA_MAIN")
+                       .set("DATA_COMMENTS", "mutated_by_store_b")
+                       .where(b::col("COLL_NAME") == "/tempZone/home/rods/grpB" &&
+                              b::col("DATA_NAME") == "delta.txt")
+                       .build_dendron();
+    morphe::Buffer dml_out;
+    ASSERT_TRUE(store_b.execute_dendron_dml(upd_ast, dml_out).ok());
+    ASSERT_TRUE(store_b.set_access("xviewer", "tempZone", "/tempZone/home/rods/grpA/alpha.txt", "null", false).ok());
+
+    // Store A MUST immediately observe both the data update and the ACL revocation (no stale cache!)
+    ASSERT_TRUE(store_->execute_dendron_query_to_resultset(data_ast, rs_a, &viewer_opts).ok());
+    ASSERT_EQ(rs_a.row_count(), 1u);
+    EXPECT_EQ(rs_a.get_field(0, 0), "delta.txt");
+    EXPECT_EQ(rs_a.get_field(0, 1), "mutated_by_store_b");
+}
+
+TEST_F(DendronPushdownTest, DistinctGeneralConcatQueriesDoNotCollideInCache) {
+    // Test with opt-in local cache enabled to verify build_query_cache_key distinguishes CONCAT specs
+    CatalogConfig cfg_cached;
+    cfg_cached.endpoints = {server().endpoint()};
+    cfg_cached.local_cluster_id = static_cast<uint16_t>(cluster_id());
+    cfg_cached.local_zone_name = "tempZone";
+    cfg_cached.enable_local_cache = true;
+    CatalogStore cached_store(std::move(cfg_cached));
+    ASSERT_TRUE(cached_store.connect().ok());
+
+    gq2::function concat_a{"CONCAT", {std::string{"A:"}, gq2::column{"DATA_NAME"}}};
+    gq2::function concat_b{"CONCAT", {std::string{"B:"}, gq2::column{"DATA_NAME"}}};
+
+    auto ast_a = b::select(concat_a).where(b::col("DATA_NAME") == "alpha.txt").build_dendron();
+    auto ast_b = b::select(concat_b).where(b::col("DATA_NAME") == "alpha.txt").build_dendron();
+
+    ResultSet rs_a, rs_b;
+    ASSERT_TRUE(cached_store.execute_dendron_query_to_resultset(ast_a, rs_a).ok());
+    ASSERT_TRUE(cached_store.execute_dendron_query_to_resultset(ast_b, rs_b).ok());
+
+    ASSERT_EQ(rs_a.row_count(), 1u);
+    ASSERT_EQ(rs_b.row_count(), 1u);
+    EXPECT_EQ(rs_a.get_field(0, 0), "A:alpha.txt");
+    EXPECT_EQ(rs_b.get_field(0, 0), "B:alpha.txt");
 }
 
 } // namespace

@@ -1,6 +1,8 @@
 #include "catalog_internal.hpp"
 
 #include <cmath>
+#include <ctime>
+#include <limits>
 #include <set>
 
 namespace irods::morphekvg_catalog {
@@ -9,87 +11,67 @@ using namespace morphe::literals;
 
 namespace {
 
-struct AttachedAvu {
-    snowflake_id_t meta_sid = 0;
-    avu data;
-};
+std::optional<int64_t> parse_ticket_expiry_epoch(std::string_view sv) noexcept {
+    if (sv.empty()) {
+        return int64_t{0};
+    }
+    // 1. Numeric epoch seconds (non-negative integer)
+    if (const auto num = detail::parse_i64_dec(sv)) {
+        if (*num < 0) {
+            return std::nullopt;
+        }
+        return *num;
+    }
+    // 2. iRODS timestamp format: YYYY-MM-DD.HH:MM:SS (also accepts space or 'T' separator)
+    if (sv.size() == 19 && sv[4] == '-' && sv[7] == '-' &&
+        (sv[10] == '.' || sv[10] == ' ' || sv[10] == 'T') &&
+        sv[13] == ':' && sv[16] == ':') {
+        auto parse_u32 = [](std::string_view part) -> std::optional<int> {
+            auto v = detail::parse_u64_dec(part);
+            if (!v || *v > 9999u) return std::nullopt;
+            return static_cast<int>(*v);
+        };
+        const auto yr = parse_u32(sv.substr(0, 4));
+        const auto mo = parse_u32(sv.substr(5, 2));
+        const auto dy = parse_u32(sv.substr(8, 2));
+        const auto hr = parse_u32(sv.substr(11, 2));
+        const auto mn = parse_u32(sv.substr(14, 2));
+        const auto sc = parse_u32(sv.substr(17, 2));
+        if (!yr || !mo || !dy || !hr || !mn || !sc) {
+            return std::nullopt;
+        }
+        if (*yr < 1970 || *mo < 1 || *mo > 12 || *dy < 1 || *dy > 31 ||
+            *hr < 0 || *hr > 23 || *mn < 0 || *mn > 59 || *sc < 0 || *sc > 59) {
+            return std::nullopt;
+        }
+        std::tm tm_in{};
+        tm_in.tm_year = *yr - 1900;
+        tm_in.tm_mon = *mo - 1;
+        tm_in.tm_mday = *dy;
+        tm_in.tm_hour = *hr;
+        tm_in.tm_min = *mn;
+        tm_in.tm_sec = *sc;
+        tm_in.tm_isdst = 0;
 
-std::vector<AttachedAvu> fetch_attached_avus(CatalogImpl& impl, snowflake_id_t target_sid) {
-    std::vector<AttachedAvu> out;
-    const auto meta_sids = impl.rpc_get_neighbors(impl.local_cluster(), target_sid, "HAS_METADATA");
-    if (meta_sids.empty()) {
-        return out;
-    }
-    std::vector<morphekvg::GraphReadOp> ops;
-    ops.reserve(meta_sids.size());
-    for (uint64_t msid : meta_sids) {
-        ops.push_back({morphekvg::GraphReadKind::NodePayload, msid, "", -999999.0, 1});
-    }
-    auto res = impl.rpc_execute_multi_read(impl.local_cluster(), ops);
-    out.reserve(meta_sids.size());
-    for (size_t i = 0; i < meta_sids.size(); ++i) {
-        if (i < res.size() && res[i].found && !res[i].bytes.empty()) {
-            morphe::Buffer mb(reinterpret_cast<const uint8_t*>(res[i].bytes.data()),
-                              res[i].bytes.size());
-            out.push_back(AttachedAvu{meta_sids[i], deserialize_avu(mb.view())});
+        std::tm tm_copy = tm_in;
+        const std::time_t epoch = ::timegm(&tm_copy);
+        if (epoch < 0) {
+            return std::nullopt;
         }
-    }
-    return out;
-}
-
-void remove_pidx_if_unshared(morphekvg::MutationBatch& batch,
-                             std::string_view scope,
-                             snowflake_id_t target_sid,
-                             const avu& removed,
-                             const std::vector<avu>& remaining) {
-    if (scope.empty() || removed.attribute.empty() || target_sid == 0) {
-        return;
-    }
-    const std::string entity_hex = format_hex64(target_sid);
-
-    bool share_str = false;
-    bool share_num = false;
-    bool share_unit = false;
-
-    const auto rem_num = try_parse_strict_double(removed.value);
-    const std::string rem_num_hex =
-        rem_num.has_value() ? morphekvg::PropertyIndex::encode_sortable_double(*rem_num) : std::string{};
-
-    for (const auto& other : remaining) {
-        if (other.attribute != removed.attribute) continue;
-        if (other.value == removed.value) {
-            share_str = true;
+        // Verify strict calendar validity (e.g. reject Feb 31)
+        std::tm tm_check{};
+        if (::gmtime_r(&epoch, &tm_check) == nullptr ||
+            tm_check.tm_year != tm_in.tm_year ||
+            tm_check.tm_mon != tm_in.tm_mon ||
+            tm_check.tm_mday != tm_in.tm_mday ||
+            tm_check.tm_hour != tm_in.tm_hour ||
+            tm_check.tm_min != tm_in.tm_min ||
+            tm_check.tm_sec != tm_in.tm_sec) {
+            return std::nullopt;
         }
-        if (rem_num.has_value()) {
-            if (const auto onum = try_parse_strict_double(other.value); onum.has_value()) {
-                if (morphekvg::PropertyIndex::encode_sortable_double(*onum) == rem_num_hex) {
-                    share_num = true;
-                }
-            }
-        }
-        if (!removed.units.empty() && other.units == removed.units) {
-            share_unit = true;
-        }
+        return static_cast<int64_t>(epoch);
     }
-
-    if (!share_str) {
-        if (const std::string sk = detail::pidx_str_key(scope, removed.attribute, removed.value, entity_hex);
-            !sk.empty()) {
-            batch.del_raw(sk);
-        }
-    }
-    if (rem_num.has_value() && !share_num) {
-        if (const std::string nk = detail::pidx_num_key(scope, removed.attribute, *rem_num, entity_hex);
-            !nk.empty()) {
-            batch.del_raw(nk);
-        }
-    }
-    if (!removed.units.empty() && !share_unit) {
-        if (const std::string uk = detail::pidx_unit_key(scope, removed.attribute, removed.units, entity_hex);
-            !uk.empty()) {
-            batch.del_raw(uk);
-        }
-    }
+    return std::nullopt;
 }
 
 bool sql_like_match(std::string_view text, std::string_view pattern) {
@@ -151,7 +133,11 @@ irods::error CatalogStore::add_avu_metadata(std::string_view type,
         return ERROR(CAT_NO_ROWS_FOUND, "AVU target entity not found: " + std::string(target_id));
     }
 
-    const auto existing = fetch_attached_avus(*impl_, target_sid);
+    auto existing_opt = detail::fetch_attached_avus(*impl_, target_sid);
+    if (!existing_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read existing AVU metadata");
+    }
+    const auto& existing = *existing_opt;
     for (const auto& item : existing) {
         if (item.data.attribute == metadata.attribute &&
             item.data.value == metadata.value &&
@@ -201,8 +187,12 @@ irods::error CatalogStore::delete_avu_metadata(std::string_view type,
         return ERROR(CAT_NO_ROWS_FOUND, "AVU target entity not found");
     }
 
-    const auto existing = fetch_attached_avus(*impl_, target_sid);
-    std::vector<AttachedAvu> to_remove;
+    auto existing_opt = detail::fetch_attached_avus(*impl_, target_sid);
+    if (!existing_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read existing AVU metadata");
+    }
+    const auto& existing = *existing_opt;
+    std::vector<detail::AttachedAvu> to_remove;
     std::vector<avu> remaining;
 
     auto matches = [&](const avu& cur) -> bool {
@@ -239,7 +229,7 @@ irods::error CatalogStore::delete_avu_metadata(std::string_view type,
         }
         batch.del_raw(index_key_type_entry(EntityType::Metadata, item.meta_sid));
         batch.del_raw(detail::index_key_avu_entry(item.data.attribute, item.data.value, item.meta_sid));
-        remove_pidx_if_unshared(batch, scope, target_sid, item.data, remaining);
+        detail::remove_pidx_if_unshared(batch, scope, target_sid, item.data, remaining);
     }
 
     if (!impl_->commit_batch(batch)) {
@@ -264,8 +254,12 @@ irods::error CatalogStore::modify_avu_metadata(std::string_view type,
         return ERROR(CAT_NO_ROWS_FOUND, "AVU target entity not found");
     }
 
-    const auto existing = fetch_attached_avus(*impl_, target_sid);
-    const AttachedAvu* target_item = nullptr;
+    auto existing_opt = detail::fetch_attached_avus(*impl_, target_sid);
+    if (!existing_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read existing AVU metadata");
+    }
+    const auto& existing = *existing_opt;
+    const detail::AttachedAvu* target_item = nullptr;
     std::vector<avu> others;
     others.reserve(existing.size());
 
@@ -310,7 +304,7 @@ irods::error CatalogStore::modify_avu_metadata(std::string_view type,
     batch.put_raw(detail::index_key_avu_entry(updated.attribute, updated.value, target_item->meta_sid),
                   mhex);
 
-    remove_pidx_if_unshared(batch, scope, target_sid, target_item->data, post_avus);
+    detail::remove_pidx_if_unshared(batch, scope, target_sid, target_item->data, post_avus);
     detail::append_avu_pidx_puts(
         batch, scope, updated.attribute, updated.value, updated.units, target_sid);
 
@@ -335,8 +329,12 @@ irods::error CatalogStore::set_avu_metadata(std::string_view type,
         return ERROR(CAT_NO_ROWS_FOUND, "AVU target entity not found");
     }
 
-    const auto existing = fetch_attached_avus(*impl_, target_sid);
-    std::vector<AttachedAvu> to_remove;
+    auto existing_opt = detail::fetch_attached_avus(*impl_, target_sid);
+    if (!existing_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read existing AVU metadata");
+    }
+    const auto& existing = *existing_opt;
+    std::vector<detail::AttachedAvu> to_remove;
     std::vector<avu> remaining;
     for (const auto& item : existing) {
         if (item.data.attribute == metadata.attribute) {
@@ -368,7 +366,7 @@ irods::error CatalogStore::set_avu_metadata(std::string_view type,
         if (item.data.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, item.data.id));
         batch.del_raw(index_key_type_entry(EntityType::Metadata, item.meta_sid));
         batch.del_raw(detail::index_key_avu_entry(item.data.attribute, item.data.value, item.meta_sid));
-        remove_pidx_if_unshared(batch, scope, target_sid, item.data, remaining);
+        detail::remove_pidx_if_unshared(batch, scope, target_sid, item.data, remaining);
     }
 
     batch.put_node(meta_sid, serialize_avu(m));
@@ -398,11 +396,19 @@ irods::error CatalogStore::copy_avu_metadata(std::string_view src_type,
         return ERROR(CAT_NO_ROWS_FOUND, "Source or destination entity not found for AVU copy");
     }
 
-    const auto src_avus = fetch_attached_avus(*impl_, src_sid);
+    auto src_avus_opt = detail::fetch_attached_avus(*impl_, src_sid);
+    if (!src_avus_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read source AVU metadata");
+    }
+    const auto& src_avus = *src_avus_opt;
     if (src_avus.empty()) {
         return SUCCESS();
     }
-    const auto dst_avus = fetch_attached_avus(*impl_, dst_sid);
+    auto dst_avus_opt = detail::fetch_attached_avus(*impl_, dst_sid);
+    if (!dst_avus_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read destination AVU metadata");
+    }
+    const auto& dst_avus = *dst_avus_opt;
     const std::string dst_scope = avu_property_scope(*dst_et);
     const std::string now = detail::now_epoch_string();
 
@@ -468,7 +474,11 @@ irods::error CatalogStore::delete_unused_avus(size_t* out_deleted) {
         }
     }
 
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to inspect AVUs via MultiRead");
+    }
+    const auto& res = *res_opt;
     morphekvg::MutationBatch batch;
     size_t deleted = 0;
 
@@ -482,10 +492,11 @@ irods::error CatalogStore::delete_unused_avus(size_t* out_deleted) {
         batch.del_node(msid);
         batch.del_raw(index_key_type_entry(EntityType::Metadata, msid));
         if (pay_r.found && !pay_r.bytes.empty()) {
-            morphe::Buffer mb(reinterpret_cast<const uint8_t*>(pay_r.bytes.data()), pay_r.bytes.size());
-            const avu a = deserialize_avu(mb.view());
-            if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
-            batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
+            if (auto mb = detail::make_validated_buffer(pay_r.bytes)) {
+                const avu a = deserialize_avu(mb->view());
+                if (a.id != 0) batch.del_raw(index_key_id(EntityType::Metadata, a.id));
+                batch.del_raw(detail::index_key_avu_entry(a.attribute, a.value, msid));
+            }
         }
         ++deleted;
         if (!impl_->flush_if_chunk_full(batch)) {
@@ -574,12 +585,16 @@ irods::error CatalogStore::set_access(std::string_view user_name,
         for (snowflake_id_t tsid : target_sids) {
             ops.push_back({morphekvg::GraphReadKind::NodePayload, tsid, "", -999999.0, 1});
         }
-        auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+        auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+        if (!res_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read ACL target payloads via MultiRead");
+        }
+        const auto& res = *res_opt;
         for (size_t i = 0; i < target_sids.size() && i < res.size(); ++i) {
             if (res[i].found && !res[i].bytes.empty()) {
-                morphe::Buffer tb(reinterpret_cast<const uint8_t*>(res[i].bytes.data()),
-                                  res[i].bytes.size());
-                target_ids[i] = tb.view().try_get_i64(0, "id"_hk).value_or(0);
+                if (auto tb = detail::make_validated_buffer(res[i].bytes)) {
+                    target_ids[i] = tb->view().try_get_i64(0, "id"_hk).value_or(0);
+                }
             }
         }
     }
@@ -639,15 +654,23 @@ irods::error CatalogStore::check_permission(snowflake_id_t user_sid,
     std::vector<morphekvg::GraphReadOp> uops(2);
     uops[0] = {morphekvg::GraphReadKind::NodePayload, user_sid, "", -999999.0, 1};
     uops[1] = {morphekvg::GraphReadKind::OutNeighbors, user_sid, "MEMBER_OF", -999999.0, 256};
-    auto ures = impl_->rpc_execute_multi_read(impl_->local_cluster(), uops);
+    auto ures_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), uops);
+    if (!ures_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read user/group info for permission check");
+    }
+    const auto& ures = *ures_opt;
     if (ures.empty() || !ures[0].found || ures[0].bytes.empty()) {
         return ERROR(CAT_INVALID_USER, "User not found");
     }
     {
-        morphe::Buffer ub(reinterpret_cast<const uint8_t*>(ures[0].bytes.data()),
-                          ures[0].bytes.size());
-        const auto utype = ub.view().try_get_str(0, "t"_hk).value_or("");
-        if (utype == "rodsadmin") {
+        auto ub = detail::make_validated_buffer(ures[0].bytes);
+        if (!ub) {
+            return ERROR(SYS_LIBRARY_ERROR, "Corrupt user payload during permission check");
+        }
+        const auto utype = ub->view().try_get_str(0, "t"_hk).value_or("");
+        const auto uzone = ub->view().try_get_str(0, "z"_hk).value_or("");
+        const std::string local_zone = impl_->local_zone();
+        if (utype == "rodsadmin" && (uzone.empty() || uzone == local_zone)) {
             out_allowed = true;
             return SUCCESS();
         }
@@ -663,7 +686,8 @@ irods::error CatalogStore::check_permission(snowflake_id_t user_sid,
 
     const int required_rank = detail::access_level_rank(level);
 
-    auto check_direct_on_target = [&](snowflake_id_t tsid) -> bool {
+    auto check_direct_on_target = [&](snowflake_id_t tsid, bool& matched) -> irods::error {
+        matched = false;
         std::vector<morphekvg::GraphReadOp> aops;
         aops.reserve(principals.size());
         for (snowflake_id_t psid : principals) {
@@ -671,19 +695,28 @@ irods::error CatalogStore::check_permission(snowflake_id_t user_sid,
                 detail::make_access_sid(impl_->local_cluster(), tsid, psid);
             aops.push_back({morphekvg::GraphReadKind::NodePayload, acc_sid, "", -999999.0, 1});
         }
-        auto ares = impl_->rpc_execute_multi_read(impl_->local_cluster(), aops);
-        for (const auto& r : ares) {
+        auto ares_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), aops);
+        if (!ares_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to read ACL entries via MultiRead");
+        }
+        for (const auto& r : *ares_opt) {
             if (!r.found || r.bytes.empty()) continue;
-            morphe::Buffer ab(reinterpret_cast<const uint8_t*>(r.bytes.data()), r.bytes.size());
-            const auto lvl = ab.view().try_get_str(0, "l"_hk).value_or("");
+            auto ab = detail::make_validated_buffer(r.bytes);
+            if (!ab) continue;
+            const auto lvl = ab->view().try_get_str(0, "l"_hk).value_or("");
             if (detail::access_level_rank(lvl) >= required_rank) {
-                return true;
+                matched = true;
+                return SUCCESS();
             }
         }
-        return false;
+        return SUCCESS();
     };
 
-    if (check_direct_on_target(target_sid)) {
+    bool direct_ok = false;
+    if (auto derr = check_direct_on_target(target_sid, direct_ok); !derr.ok()) {
+        return derr;
+    }
+    if (direct_ok) {
         out_allowed = true;
         return SUCCESS();
     }
@@ -701,7 +734,11 @@ irods::error CatalogStore::check_permission(snowflake_id_t user_sid,
         std::vector<morphekvg::GraphReadOp> pops(2);
         pops[0] = {morphekvg::GraphReadKind::OutNeighbors, cur, "IN_COLLECTION", -999999.0, 4};
         pops[1] = {morphekvg::GraphReadKind::OutNeighbors, cur, "CHILD_OF", -999999.0, 4};
-        auto pres = impl_->rpc_execute_multi_read(impl_->local_cluster(), pops);
+        auto pres_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), pops);
+        if (!pres_opt) {
+            return ERROR(SYS_LIBRARY_ERROR, "Failed to traverse parent collections for ACL check");
+        }
+        const auto& pres = *pres_opt;
 
         snowflake_id_t parent_sid = 0;
         if (!pres.empty() && !pres[0].neighbors.empty()) {
@@ -717,7 +754,11 @@ irods::error CatalogStore::check_permission(snowflake_id_t user_sid,
         if (!pbuf) break;
         const auto inh = pbuf->view().try_get_str(0, "inh"_hk).value_or("0");
         if (inh == "1") {
-            if (check_direct_on_target(parent_sid)) {
+            bool inh_ok = false;
+            if (auto ierr = check_direct_on_target(parent_sid, inh_ok); !ierr.ok()) {
+                return ierr;
+            }
+            if (inh_ok) {
                 out_allowed = true;
                 return SUCCESS();
             }
@@ -754,7 +795,11 @@ irods::error CatalogStore::get_collection_acls(std::string_view coll_name,
         ops.push_back({morphekvg::GraphReadKind::NodePayload, asid, "", -999999.0, 1});
         ops.push_back({morphekvg::GraphReadKind::OutNeighbors, asid, "GRANTED_TO", -999999.0, 4});
     }
-    auto res = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    auto res_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), ops);
+    if (!res_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read collection ACLs via MultiRead");
+    }
+    const auto& res = *res_opt;
 
     std::vector<std::pair<std::string, snowflake_id_t>> acc_users;
     std::vector<morphekvg::GraphReadOp> uops;
@@ -762,19 +807,25 @@ irods::error CatalogStore::get_collection_acls(std::string_view coll_name,
         const auto& pr = res[i * 2];
         const auto& ur = res[i * 2 + 1];
         if (!pr.found || pr.bytes.empty() || ur.neighbors.empty()) continue;
-        morphe::Buffer ab(reinterpret_cast<const uint8_t*>(pr.bytes.data()), pr.bytes.size());
-        const std::string lvl(ab.view().try_get_str(0, "l"_hk).value_or(""));
+        auto ab = detail::make_validated_buffer(pr.bytes);
+        if (!ab) continue;
+        const std::string lvl(ab->view().try_get_str(0, "l"_hk).value_or(""));
         const snowflake_id_t usid = ur.neighbors.front();
         acc_users.emplace_back(lvl, usid);
         uops.push_back({morphekvg::GraphReadKind::NodePayload, usid, "", -999999.0, 1});
     }
 
-    auto ures = impl_->rpc_execute_multi_read(impl_->local_cluster(), uops);
+    auto ures_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), uops);
+    if (!ures_opt) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to read ACL users via MultiRead");
+    }
+    const auto& ures = *ures_opt;
     out_acls.reserve(acc_users.size());
     for (size_t i = 0; i < acc_users.size() && i < ures.size(); ++i) {
         if (!ures[i].found || ures[i].bytes.empty()) continue;
-        morphe::Buffer ub(reinterpret_cast<const uint8_t*>(ures[i].bytes.data()), ures[i].bytes.size());
-        const user u = deserialize_user(ub.view());
+        auto ub = detail::make_validated_buffer(ures[i].bytes);
+        if (!ub) continue;
+        const user u = deserialize_user(ub->view());
         out_acls.push_back(AclEntry{u.name, u.zone, acc_users[i].first, u.type});
     }
     return SUCCESS();
@@ -880,7 +931,7 @@ irods::error CatalogStore::delete_ticket(std::string_view ticket_string,
         return ERROR(CAT_TICKET_INVALID, "Ticket payload missing");
     }
     const std::string owner(buf_opt->view().try_get_str(0, "un"_hk).value_or(""));
-    if (!is_admin && !calling_user.empty() && !owner.empty() && calling_user != owner) {
+    if (!is_admin && (calling_user.empty() || owner.empty() || calling_user != owner)) {
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Not authorized to delete ticket");
     }
 
@@ -919,7 +970,7 @@ irods::error CatalogStore::modify_ticket(std::string_view ticket_string,
     }
     morphe::Buffer buf = std::move(*buf_opt);
     const std::string owner(buf.view().try_get_str(0, "un"_hk).value_or(""));
-    if (!is_admin && !calling_user.empty() && !owner.empty() && calling_user != owner) {
+    if (!is_admin && (calling_user.empty() || owner.empty() || calling_user != owner)) {
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Not authorized to modify ticket");
     }
 
@@ -936,6 +987,10 @@ irods::error CatalogStore::modify_ticket(std::string_view ticket_string,
     };
 
     if (op == "add" || op == "remove") {
+        if (arg2.empty() || arg2.find(',') != std::string_view::npos) {
+            return ERROR(CAT_INVALID_ARGUMENT,
+                         "Ticket restriction value cannot be empty or contain ','");
+        }
         const bool is_add = (op == "add");
         if (arg1 == "host") {
             edit_csv_field("h"_hk, is_add, arg2);
@@ -948,17 +1003,21 @@ irods::error CatalogStore::modify_ticket(std::string_view ticket_string,
         }
     } else if (op == "uses") {
         auto v = detail::parse_i64_dec(arg1);
-        if (!v) return ERROR(CAT_INVALID_ARGUMENT, "Invalid uses limit");
+        if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid uses limit");
         buf.set_i64(0, "ul"_hk, *v);
     } else if (op == "write-file") {
         auto v = detail::parse_i64_dec(arg1);
-        if (!v) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-file limit");
+        if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-file limit");
         buf.set_i64(0, "wfl"_hk, *v);
     } else if (op == "write-byte") {
         auto v = detail::parse_i64_dec(arg1);
-        if (!v) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-byte limit");
+        if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-byte limit");
         buf.set_i64(0, "wbl"_hk, *v);
     } else if (op == "expire") {
+        if (!arg1.empty() && !parse_ticket_expiry_epoch(arg1).has_value()) {
+            return ERROR(CAT_INVALID_ARGUMENT,
+                         "Invalid ticket expiration timestamp: " + std::string(arg1));
+        }
         buf.set_str(0, "ex"_hk, arg1);
     } else {
         return ERROR(CAT_INVALID_ARGUMENT, "Unknown ticket modify op: " + std::string(op));
@@ -1020,12 +1079,14 @@ irods::error CatalogStore::validate_ticket(std::string_view ticket_str,
     }
     const morphe::BufferView bv = buf_opt->view();
 
-    // 1. Expiry check
+    // 1. Expiry check (supports numeric epoch seconds AND iRODS YYYY-MM-DD.HH:MM:SS UTC; fail closed)
     if (const auto ex_sv = bv.try_get_str(0, "ex"_hk); ex_sv && !ex_sv->empty()) {
-        if (const auto ex_ts = detail::parse_i64_dec(*ex_sv); ex_ts && *ex_ts > 0) {
-            if (detail::now_epoch_i64() > *ex_ts) {
-                return ERROR(CAT_TICKET_EXPIRED, "Ticket has expired");
-            }
+        const auto ex_ts = parse_ticket_expiry_epoch(*ex_sv);
+        if (!ex_ts) {
+            return ERROR(CAT_TICKET_EXPIRED, "Unparseable ticket expiration timestamp");
+        }
+        if (*ex_ts > 0 && detail::now_epoch_i64() > *ex_ts) {
+            return ERROR(CAT_TICKET_EXPIRED, "Ticket has expired");
         }
     }
 
@@ -1054,15 +1115,27 @@ irods::error CatalogStore::validate_ticket(std::string_view ticket_str,
         }
     }
 
-    // 5. Group restrictions
+    // 5. Group restrictions (batched via 1 MultiRead)
     const auto groups = detail::split_csv(bv.try_get_str(0, "ag"_hk).value_or(""));
     if (!groups.empty()) {
         const snowflake_id_t usid = resolve_user(client_user, "");
         bool in_allowed_group = false;
         if (usid != 0) {
             const auto g_sids = impl_->rpc_get_neighbors(impl_->local_cluster(), usid, "MEMBER_OF");
-            for (uint64_t gsid : g_sids) {
-                if (auto gb = impl_->rpc_get_node_payload(impl_->local_cluster(), gsid)) {
+            if (!g_sids.empty()) {
+                std::vector<morphekvg::GraphReadOp> gops;
+                gops.reserve(g_sids.size());
+                for (uint64_t gsid : g_sids) {
+                    gops.push_back({morphekvg::GraphReadKind::NodePayload, gsid, "", -999999.0, 1});
+                }
+                auto gres_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), gops);
+                if (!gres_opt) {
+                    return ERROR(SYS_LIBRARY_ERROR, "Failed to read user groups for ticket validation");
+                }
+                for (const auto& gr : *gres_opt) {
+                    if (!gr.found || gr.bytes.empty()) continue;
+                    auto gb = detail::make_validated_buffer(gr.bytes);
+                    if (!gb) continue;
                     const auto gname = gb->view().try_get_str(0, "n"_hk).value_or("");
                     if (std::find(groups.begin(), groups.end(), gname) != groups.end()) {
                         in_allowed_group = true;
@@ -1100,30 +1173,56 @@ irods::error CatalogStore::check_ticket_access(std::string_view ticket_str,
     }
     const morphe::BufferView bv = buf_opt->view();
     const std::string ttype(bv.try_get_str(0, "t"_hk).value_or("read"));
-    const std::string req_type = detail::canonical_access_level(access_type);
-    const bool wants_write = (req_type == "modify_object" || req_type == "own" ||
-                              req_type == "create_object" || req_type == "delete_object");
+    const int req_rank = detail::access_level_rank(access_type);
+    if (req_rank <= 0) {
+        return ERROR(CAT_INVALID_ARGUMENT, "Invalid access type for ticket check");
+    }
+    const bool wants_write = (req_rank > detail::access_level_rank("read_object"));
     if (wants_write && ttype != "write") {
         return ERROR(CAT_NO_ACCESS_PERMISSION, "Read-only ticket cannot grant write access");
     }
 
     const snowflake_id_t ticket_target_sid =
         static_cast<snowflake_id_t>(bv.try_get_i64(0, "tsid"_hk).value_or(0));
-    if (obj_sid != 0 && ticket_target_sid != 0 && obj_sid != ticket_target_sid) {
-        // Check if obj_sid is inside ticket's target collection
+    if (obj_sid == 0 || ticket_target_sid == 0) {
+        return ERROR(CAT_NO_ACCESS_PERMISSION, "Invalid object or ticket target SID");
+    }
+    if (obj_sid != ticket_target_sid) {
+        // For collection tickets, verify containment strictly via graph ancestry edges
+        // (IN_COLLECTION -> CHILD_OF chain, bounded depth 128), NEVER creation-time `tp` path!
         const std::string ot(bv.try_get_str(0, "ot"_hk).value_or(""));
-        const std::string tp(bv.try_get_str(0, "tp"_hk).value_or(""));
         bool inside = false;
-        if (ot == "collection" && !tp.empty()) {
-            if (auto ob = impl_->rpc_get_node_payload(impl_->local_cluster(), obj_sid)) {
-                const auto fp = ob->view().try_get_str(0, "fp"_hk);
-                const auto cn = ob->view().try_get_str(0, "n"_hk);
-                const std::string_view obj_path = (fp && !fp->empty()) ? *fp : cn.value_or("");
-                if (obj_path == tp ||
-                    (obj_path.size() > tp.size() && obj_path.starts_with(tp) &&
-                     obj_path[tp.size()] == '/')) {
-                    inside = true;
+        if (ot == "collection") {
+            snowflake_id_t cur = obj_sid;
+            std::unordered_set<snowflake_id_t> visited;
+            visited.insert(cur);
+            for (int depth = 0; depth < 128; ++depth) {
+                std::vector<morphekvg::GraphReadOp> pops(2);
+                pops[0] = {morphekvg::GraphReadKind::OutNeighbors, cur, "IN_COLLECTION", -999999.0, 4};
+                pops[1] = {morphekvg::GraphReadKind::OutNeighbors, cur, "CHILD_OF", -999999.0, 4};
+                auto pres_opt = impl_->rpc_execute_multi_read(impl_->local_cluster(), pops);
+                if (!pres_opt) {
+                    return ERROR(SYS_LIBRARY_ERROR,
+                                 "Failed to verify collection ancestry for ticket check");
                 }
+                const auto& pres = *pres_opt;
+                snowflake_id_t parent_sid = 0;
+                if (!pres[0].neighbors.empty()) {
+                    parent_sid = pres[0].neighbors.front();
+                } else if (!pres[1].neighbors.empty()) {
+                    parent_sid = pres[1].neighbors.front();
+                }
+                if (parent_sid == 0) {
+                    break;
+                }
+                if (parent_sid == ticket_target_sid) {
+                    inside = true;
+                    break;
+                }
+                if (!visited.insert(parent_sid).second) {
+                    break;
+                }
+                cur = parent_sid;
             }
         }
         if (!inside) {
@@ -1149,6 +1248,9 @@ irods::error CatalogStore::check_ticket_access(std::string_view ticket_str,
 irods::error CatalogStore::update_ticket_write_bytes(std::string_view ticket_str,
                                                      snowflake_id_t /*obj_sid*/,
                                                      int64_t bytes) {
+    if (bytes < 0) {
+        return ERROR(CAT_INVALID_ARGUMENT, "Ticket write bytes cannot be negative");
+    }
     const snowflake_id_t sid = resolve_ticket_sid(*this, *impl_, ticket_str);
     if (sid == 0) {
         return ERROR(CAT_TICKET_INVALID, "Ticket not found");
@@ -1160,6 +1262,9 @@ irods::error CatalogStore::update_ticket_write_bytes(std::string_view ticket_str
     morphe::Buffer buf = std::move(*buf_opt);
     const int64_t wbl = buf.view().try_get_i64(0, "wbl"_hk).value_or(0);
     const int64_t wbc = buf.view().try_get_i64(0, "wbc"_hk).value_or(0);
+    if (wbc < 0 || bytes > std::numeric_limits<int64_t>::max() - wbc) {
+        return ERROR(CAT_TICKET_WRITE_BYTES_EXCEEDED, "Ticket write-byte count overflow");
+    }
     const int64_t next_wbc = wbc + bytes;
     if (wbl > 0 && next_wbc > wbl) {
         return ERROR(CAT_TICKET_WRITE_BYTES_EXCEEDED, "Ticket write-byte limit exceeded");
@@ -1192,21 +1297,25 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
     }
     buf.set_i64(0, "uc"_hk, uc + 1);
 
+    std::string sess_key;
+    bool should_record_session_file = false;
     const std::string ttype(buf.view().try_get_str(0, "t"_hk).value_or("read"));
     if (ttype == "write" && data_id != 0) {
-        const std::string sess_key = std::string(ticket_str) + ":" + std::to_string(data_id);
-        bool first_in_session = false;
+        sess_key = std::string(ticket_str) + ":" + std::to_string(data_id);
+        bool already_in_session = false;
         {
             std::lock_guard<std::mutex> lk(impl_->ticket_session_mu);
-            first_in_session = impl_->ticket_session_files.insert(sess_key).second;
+            already_in_session = (impl_->ticket_session_files.find(sess_key) !=
+                                  impl_->ticket_session_files.end());
         }
-        if (first_in_session) {
+        if (!already_in_session) {
             const int64_t wfl = buf.view().try_get_i64(0, "wfl"_hk).value_or(0);
             const int64_t wfc = buf.view().try_get_i64(0, "wfc"_hk).value_or(0);
             if (wfl > 0 && wfc >= wfl) {
                 return ERROR(CAT_TICKET_WRITE_USES_EXCEEDED, "Ticket write-file limit exceeded");
             }
             buf.set_i64(0, "wfc"_hk, wfc + 1);
+            should_record_session_file = true;
         }
     }
 
@@ -1215,6 +1324,10 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
     batch.put_node(sid, buf);
     if (!impl_->commit_batch(batch)) {
         return ERROR(SYS_LIBRARY_ERROR, "Failed to increment ticket uses");
+    }
+    if (should_record_session_file) {
+        std::lock_guard<std::mutex> lk(impl_->ticket_session_mu);
+        impl_->ticket_session_files.insert(std::move(sess_key));
     }
     return SUCCESS();
 }
