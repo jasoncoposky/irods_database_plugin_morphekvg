@@ -640,6 +640,69 @@ irods::error CatalogStore::set_access(std::string_view user_name,
     return SUCCESS();
 }
 
+irods::error CatalogStore::set_resource_access(std::string_view user_name,
+                                               std::string_view zone,
+                                               std::string_view resc_name,
+                                               std::string_view level) {
+    const std::string canon_level = detail::canonical_access_level(level);
+    if (canon_level == "inherit" || canon_level == "noinherit") {
+        return ERROR(CAT_INVALID_ARGUMENT, "Inheritance applies only to collections");
+    }
+
+    const snowflake_id_t user_sid = resolve_user(user_name, zone);
+    if (user_sid == 0) {
+        return ERROR(CAT_INVALID_USER, "User/group not found: " + std::string(user_name));
+    }
+
+    snowflake_id_t resc_sid = 0;
+    if (auto err = resolve_resource_name(resc_name, resc_sid); !err.ok()) {
+        return err;
+    }
+
+    int64_t user_irods_id = 0;
+    int64_t resc_irods_id = 0;
+    if (canon_level != "null") {
+        if (auto ubuf = impl_->rpc_get_node_payload(impl_->local_cluster(), user_sid)) {
+            user_irods_id = ubuf->view().try_get_i64(0, "id"_hk).value_or(0);
+        }
+        if (auto rbuf = impl_->rpc_get_node_payload(impl_->local_cluster(), resc_sid)) {
+            resc_irods_id = rbuf->view().try_get_i64(0, "id"_hk).value_or(0);
+        }
+    }
+
+    const snowflake_id_t acc_sid =
+        detail::make_access_sid(impl_->local_cluster(), resc_sid, user_sid);
+    const std::string ahex = format_hex64(acc_sid);
+    morphekvg::MutationBatch batch;
+
+    if (canon_level == "null") {
+        batch.del_edge(resc_sid, "HAS_ACCESS", 1.0, acc_sid);
+        batch.del_edge(acc_sid, "GRANTED_TO", 1.0, user_sid);
+        batch.del_node(acc_sid);
+        batch.del_raw(index_key_type_entry(EntityType::Access, acc_sid));
+    } else {
+        const std::string now = detail::now_epoch_string();
+        morphe::Buffer abuf;
+        abuf.init_object();
+        abuf.set_str(0, "l"_hk, canon_level);
+        abuf.set_i64(0, "user_id"_hk, user_irods_id);
+        abuf.set_i64(0, "oid"_hk, resc_irods_id);
+        abuf.set_str(0, "t"_hk, "access_type");
+        abuf.set_str(0, "mt"_hk, now);
+
+        batch.put_node(acc_sid, abuf);
+        batch.put_raw(index_key_type_entry(EntityType::Access, acc_sid), ahex);
+        batch.add_edge(resc_sid, "HAS_ACCESS", 1.0, acc_sid);
+        batch.add_edge(acc_sid, "GRANTED_TO", 1.0, user_sid);
+    }
+
+    if (!impl_->commit_batch(batch)) {
+        return ERROR(SYS_LIBRARY_ERROR, "Failed to set resource ACL");
+    }
+    CatalogStore::bump_write_generation();
+    return SUCCESS();
+}
+
 irods::error CatalogStore::check_permission(snowflake_id_t user_sid,
                                             snowflake_id_t target_sid,
                                             std::string_view level,

@@ -111,6 +111,32 @@ TEST_F(PluginDataTest, RegisterModifyRenameMoveAndReplicas) {
     EXPECT_EQ(rows[1][3], "8192");
     EXPECT_EQ(rows[1][4], "sha2:final8192");
 
+    // Negative replNum rejected with CAT_INVALID_ARGUMENT
+    dataObjInfo_t bad_unreg = dst_repl;
+    bad_unreg.replNum = -1;
+    EXPECT_EQ(call_op(irods::DATABASE_OP_UNREG_REPLICA, &bad_unreg, static_cast<keyValPair_t*>(nullptr))
+                  .code(),
+              CAT_INVALID_ARGUMENT);
+
+    // Non-admin cannot modify rods's data object metadata (even with ADMIN_KW or empty username)
+    ASSERT_TRUE(register_user("alice", "rodsuser").ok());
+    rsComm_t alice_comm = make_user_comm("alice");
+    keyValPair_t admin_param{};
+    addKeyVal(&admin_param, ADMIN_KW, "");
+    addKeyVal(&admin_param, DATA_COMMENTS_KW, "tampered");
+    EXPECT_EQ(call_op_comm(&alice_comm, irods::DATABASE_OP_MOD_DATA_OBJ_META, &obj, &admin_param).code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    clearKeyVal(&admin_param);
+
+    keyValPair_t normal_param{};
+    addKeyVal(&normal_param, DATA_COMMENTS_KW, "tampered");
+    EXPECT_EQ(call_op_comm(&alice_comm, irods::DATABASE_OP_MOD_DATA_OBJ_META, &obj, &normal_param).code(),
+              CAT_NO_ACCESS_PERMISSION);
+    rsComm_t empty_user_comm{};
+    EXPECT_EQ(call_op_comm(&empty_user_comm, irods::DATABASE_OP_MOD_DATA_OBJ_META, &obj, &normal_param).code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    clearKeyVal(&normal_param);
+
     // Unregister replica 1
     dataObjInfo_t unreg = dst_repl;
     unreg.replNum = 1;

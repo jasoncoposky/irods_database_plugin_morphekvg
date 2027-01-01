@@ -122,7 +122,9 @@ public:
                                      std::string_view zone,
                                      std::string_view token,
                                      bool& out_valid);
-    irods::error remove_session_tokens(std::string_view user_name, std::string_view zone = "");
+    irods::error remove_session_tokens(std::string_view user_name,
+                                       std::string_view zone = "",
+                                       bool expired_only = false);
 
     // ------------------------------------------------------------------------
     // Resources
@@ -235,6 +237,10 @@ public:
                             std::string_view target_path,
                             std::string_view level,
                             bool recursive = false);
+    irods::error set_resource_access(std::string_view user_name,
+                                     std::string_view zone,
+                                     std::string_view resc_name,
+                                     std::string_view level);
     irods::error check_permission(snowflake_id_t user_sid,
                                   snowflake_id_t target_sid,
                                   std::string_view level,
@@ -334,13 +340,15 @@ public:
         const dendron::AstModule& ast,
         const irods::experimental::genquery2::options* opts,
         morphe::Buffer& out_buf,
-        const std::vector<uint64_t>& explicit_starts = {});
+        const std::vector<uint64_t>& explicit_starts = {},
+        std::string_view client_host = {});
 
     irods::error execute_dendron_query_to_resultset(
         const dendron::AstModule& ast,
         ResultSet& out_rs,
         const irods::experimental::genquery2::options* opts = nullptr,
-        const std::vector<uint64_t>& explicit_starts = {});
+        const std::vector<uint64_t>& explicit_starts = {},
+        std::string_view client_host = {});
 
     irods::error execute_dendron_dml(const dendron::AstModule& ast, morphe::Buffer& out_buf);
     irods::error execute_dendron_dml_batch(const dendron::AstModule& ast);

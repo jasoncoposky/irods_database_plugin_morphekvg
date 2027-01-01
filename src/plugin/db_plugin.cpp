@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
@@ -18,12 +19,15 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <pthread.h>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <strings.h>
+#include <unistd.h>
 #include <vector>
 
 namespace irods::morphekvg_plugin {
@@ -32,51 +36,32 @@ namespace {
 
 using namespace morphe::literals;
 
-std::mutex g_registry_mu;
-std::vector<PluginState*> g_active_states;
+std::atomic<uint64_t> g_fork_generation{0};
 std::once_flag g_atfork_once;
 
-void atfork_prepare() {
-    g_registry_mu.lock();
-    // g_active_states is kept sorted by pointer address for strict lock ordering.
-    for (PluginState* st : g_active_states) {
-        if (st != nullptr) {
-            st->mu.lock();
-        }
-    }
-}
-
-void atfork_parent() {
-    for (auto it = g_active_states.rbegin(); it != g_active_states.rend(); ++it) {
-        if (*it != nullptr) {
-            (*it)->mu.unlock();
-        }
-    }
-    g_registry_mu.unlock();
-}
-
 void atfork_child() {
-    for (PluginState* st : g_active_states) {
-        if (st != nullptr) {
-            if (st->store) {
-                st->store->reset_after_fork();
-            }
-            st->session_ticket.clear();
-            st->session_client_addr.clear();
-            st->session_client_user.clear();
-            st->session_client_zone.clear();
-            st->prev_chal_sig.clear();
-            st->mu.unlock();
-        }
-    }
-    g_registry_mu.unlock();
+    // Strictly async-signal-safe: single atomic increment, zero locks, zero heap allocations.
+    g_fork_generation.fetch_add(1, std::memory_order_release);
 }
 
-void ensure_atfork_registered() {
-    std::call_once(g_atfork_once, []() {
-        (void)::pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
-    });
-}
+struct ScrubBuffer {
+    void* ptr;
+    size_t len;
+    ~ScrubBuffer() {
+        if (ptr != nullptr && len > 0) {
+            ::explicit_bzero(ptr, len);
+        }
+    }
+};
+
+struct ScrubString {
+    std::string& str;
+    ~ScrubString() {
+        if (!str.empty()) {
+            ::explicit_bzero(str.data(), str.size());
+        }
+    }
+};
 
 std::string trim_ws(std::string_view sv) {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
@@ -88,7 +73,19 @@ std::string trim_ws(std::string_view sv) {
     return std::string(sv);
 }
 
-void parse_endpoints_spec(std::string_view spec, irods::morphekvg_catalog::CatalogConfig& cfg) {
+void add_federated_zone_unique(std::vector<irods::morphekvg_catalog::FederatedZone>& zones,
+                               irods::morphekvg_catalog::FederatedZone&& fz) {
+    for (const auto& existing : zones) {
+        if (existing.cluster_id == fz.cluster_id && existing.endpoint == fz.endpoint) {
+            return;
+        }
+    }
+    zones.push_back(std::move(fz));
+}
+
+bool parse_endpoints_spec(std::string_view spec,
+                          irods::morphekvg_catalog::CatalogConfig& cfg,
+                          bool cluster_id_explicitly_set) {
     std::vector<std::string> primary_eps;
     std::vector<irods::morphekvg_catalog::FederatedZone> fed_zones;
 
@@ -107,23 +104,24 @@ void parse_endpoints_spec(std::string_view spec, irods::morphekvg_catalog::Catal
                 uint32_t cid = 0;
                 const auto [ptr, ec] =
                     std::from_chars(cid_str.data(), cid_str.data() + cid_str.size(), cid);
-                if (ec == std::errc{} && ptr == cid_str.data() + cid_str.size() && !ep.empty()) {
-                    if (primary_eps.empty() &&
-                        (cid == cfg.local_cluster_id || cfg.local_cluster_id == 1)) {
+                if (ec == std::errc{} && ptr == cid_str.data() + cid_str.size() &&
+                    cid >= 1 && cid <= 65535 && !ep.empty()) {
+                    if (!cluster_id_explicitly_set && primary_eps.empty()) {
                         cfg.local_cluster_id = static_cast<uint16_t>(cid);
                         primary_eps.push_back(ep);
                     } else if (cid == cfg.local_cluster_id) {
                         primary_eps.push_back(ep);
                     } else {
-                        fed_zones.push_back(irods::morphekvg_catalog::FederatedZone{
-                            "cluster_" + std::to_string(cid),
-                            static_cast<uint16_t>(cid),
-                            ep,
-                        });
+                        add_federated_zone_unique(
+                            fed_zones,
+                            irods::morphekvg_catalog::FederatedZone{
+                                "cluster_" + std::to_string(cid),
+                                static_cast<uint16_t>(cid),
+                                ep,
+                            });
                     }
-                } else if (!ep.empty()) {
-                    primary_eps.push_back(ep);
                 }
+                // Malformed or out-of-range prefix=ep entries are intentionally ignored.
             } else {
                 primary_eps.push_back(tok);
             }
@@ -134,23 +132,35 @@ void parse_endpoints_spec(std::string_view spec, irods::morphekvg_catalog::Catal
         pos = comma + 1;
     }
 
+    bool applied_primary = false;
     if (!primary_eps.empty()) {
         cfg.endpoints = std::move(primary_eps);
+        applied_primary = true;
     }
     for (auto& fz : fed_zones) {
-        cfg.federated_zones.push_back(std::move(fz));
+        add_federated_zone_unique(cfg.federated_zones, std::move(fz));
     }
+    return applied_primary;
 }
 
-void parse_context_string(std::string_view ctx_str, irods::morphekvg_catalog::CatalogConfig& cfg) {
+void parse_context_string(std::string_view ctx_str,
+                          irods::morphekvg_catalog::CatalogConfig& cfg,
+                          bool& ctx_set_endpoints,
+                          bool& ctx_set_zone,
+                          bool& ctx_set_cluster,
+                          bool& ctx_set_timeout) {
     const std::string trimmed = trim_ws(ctx_str);
     if (trimmed.empty()) {
         return;
     }
     if (trimmed.rfind("tcp://", 0) == 0 || trimmed.rfind("ipc://", 0) == 0) {
-        parse_endpoints_spec(trimmed, cfg);
+        if (parse_endpoints_spec(trimmed, cfg, ctx_set_cluster)) {
+            ctx_set_endpoints = true;
+        }
         return;
     }
+    // Defer endpoints parsing until after cluster_id is parsed so key ordering doesn't matter.
+    std::string deferred_endpoints;
     size_t pos = 0;
     while (pos <= trimmed.size()) {
         const size_t sep = trimmed.find(';', pos);
@@ -162,20 +172,23 @@ void parse_context_string(std::string_view ctx_str, irods::morphekvg_catalog::Ca
             const std::string key = trim_ws(part.substr(0, eq));
             const std::string val = trim_ws(part.substr(eq + 1));
             if ((key == "endpoint" || key == "endpoints") && !val.empty()) {
-                parse_endpoints_spec(val, cfg);
+                deferred_endpoints = val;
             } else if (key == "zone" && !val.empty()) {
                 cfg.local_zone_name = val;
+                ctx_set_zone = true;
             } else if (key == "cluster_id" && !val.empty()) {
                 uint32_t cid = 0;
                 const auto [p, ec] = std::from_chars(val.data(), val.data() + val.size(), cid);
-                if (ec == std::errc{} && p == val.data() + val.size() && cid > 0 && cid <= 65535) {
+                if (ec == std::errc{} && p == val.data() + val.size() && cid >= 1 && cid <= 65535) {
                     cfg.local_cluster_id = static_cast<uint16_t>(cid);
+                    ctx_set_cluster = true;
                 }
             } else if (key == "timeout_ms" && !val.empty()) {
                 int ms = 0;
                 const auto [p, ec] = std::from_chars(val.data(), val.data() + val.size(), ms);
                 if (ec == std::errc{} && p == val.data() + val.size() && ms > 0) {
                     cfg.rpc_timeout_ms = ms;
+                    ctx_set_timeout = true;
                 }
             }
         }
@@ -184,26 +197,34 @@ void parse_context_string(std::string_view ctx_str, irods::morphekvg_catalog::Ca
         }
         pos = sep + 1;
     }
+    if (!deferred_endpoints.empty()) {
+        if (parse_endpoints_spec(deferred_endpoints, cfg, ctx_set_cluster)) {
+            ctx_set_endpoints = true;
+        }
+    }
 }
 
 void apply_server_config_fallback(irods::morphekvg_catalog::CatalogConfig& cfg,
-                                  bool env_set_endpoints,
-                                  bool env_set_zone,
-                                  bool env_set_cluster,
-                                  bool env_set_timeout) {
+                                  bool skip_endpoints,
+                                  bool skip_zone,
+                                  bool skip_cluster,
+                                  bool skip_timeout) {
     try {
-        const auto& prop_map = irods::server_properties::instance().map();
+        const auto prop_map = irods::server_properties::instance().map();
         const auto& j = prop_map.get_json();
         if (!j.is_object()) {
             return;
         }
-        if (!env_set_zone && j.contains("zone_name") && j.at("zone_name").is_string()) {
+        if (!skip_zone && j.contains("zone_name") && j.at("zone_name").is_string() &&
+            !j.at("zone_name").get_ref<const std::string&>().empty()) {
             cfg.local_zone_name = j.at("zone_name").get<std::string>();
         }
-        if (j.contains("zone_user") && j.at("zone_user").is_string()) {
+        if (j.contains("zone_user") && j.at("zone_user").is_string() &&
+            !j.at("zone_user").get_ref<const std::string&>().empty()) {
             cfg.admin_user = j.at("zone_user").get<std::string>();
         }
-        if (j.contains("default_resource_name") && j.at("default_resource_name").is_string()) {
+        if (j.contains("default_resource_name") && j.at("default_resource_name").is_string() &&
+            !j.at("default_resource_name").get_ref<const std::string&>().empty()) {
             cfg.default_resource = j.at("default_resource_name").get<std::string>();
         }
         if (j.contains("default_resource_directory") &&
@@ -220,15 +241,19 @@ void apply_server_config_fallback(irods::morphekvg_catalog::CatalogConfig& cfg,
         }
         const auto& db_cfg = pc.at("database");
 
+        auto extract_spec = [](const nlohmann::json& obj) -> const nlohmann::json* {
+            if (obj.contains("plugin_specific_configuration") &&
+                obj.at("plugin_specific_configuration").is_object()) {
+                return &obj.at("plugin_specific_configuration");
+            }
+            return &obj;
+        };
+
         const nlohmann::json* spec = nullptr;
         if (db_cfg.contains("morphekvg") && db_cfg.at("morphekvg").is_object()) {
-            const auto& mk = db_cfg.at("morphekvg");
-            if (mk.contains("plugin_specific_configuration") &&
-                mk.at("plugin_specific_configuration").is_object()) {
-                spec = &mk.at("plugin_specific_configuration");
-            } else {
-                spec = &mk;
-            }
+            spec = extract_spec(db_cfg.at("morphekvg"));
+        } else if (db_cfg.contains("l3kvg") && db_cfg.at("l3kvg").is_object()) {
+            spec = extract_spec(db_cfg.at("l3kvg"));
         } else if (db_cfg.contains("plugin_specific_configuration") &&
                    db_cfg.at("plugin_specific_configuration").is_object()) {
             spec = &db_cfg.at("plugin_specific_configuration");
@@ -238,49 +263,69 @@ void apply_server_config_fallback(irods::morphekvg_catalog::CatalogConfig& cfg,
             return;
         }
 
-        if (!env_set_cluster && spec->contains("cluster_id") &&
-            spec->at("cluster_id").is_number_unsigned()) {
-            const auto cid = spec->at("cluster_id").get<uint64_t>();
-            if (cid > 0 && cid <= 65535) {
+        bool cluster_explicit = skip_cluster;
+        if (!skip_cluster && spec->contains("cluster_id") &&
+            spec->at("cluster_id").is_number_integer()) {
+            const int64_t cid = spec->at("cluster_id").get<int64_t>();
+            if (cid >= 1 && cid <= 65535) {
                 cfg.local_cluster_id = static_cast<uint16_t>(cid);
+                cluster_explicit = true;
             }
         }
-        if (!env_set_timeout && spec->contains("rpc_timeout_ms") &&
+        if (!skip_timeout && spec->contains("rpc_timeout_ms") &&
             spec->at("rpc_timeout_ms").is_number_integer()) {
-            const int ms = spec->at("rpc_timeout_ms").get<int>();
-            if (ms > 0) {
-                cfg.rpc_timeout_ms = ms;
+            const int64_t ms = spec->at("rpc_timeout_ms").get<int64_t>();
+            if (ms > 0 && ms <= std::numeric_limits<int>::max()) {
+                cfg.rpc_timeout_ms = static_cast<int>(ms);
             }
         }
-        if (!env_set_endpoints) {
+        if (!skip_endpoints) {
             if (spec->contains("endpoints") && spec->at("endpoints").is_array()) {
                 std::vector<std::string> eps;
                 for (const auto& item : spec->at("endpoints")) {
-                    if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
-                        eps.push_back(item.get<std::string>());
+                    if (item.is_string()) {
+                        const std::string ep = trim_ws(item.get_ref<const std::string&>());
+                        if (!ep.empty()) {
+                            eps.push_back(ep);
+                        }
                     }
                 }
                 if (!eps.empty()) {
                     cfg.endpoints = std::move(eps);
                 }
             } else if (spec->contains("endpoints") && spec->at("endpoints").is_string()) {
-                parse_endpoints_spec(spec->at("endpoints").get<std::string>(), cfg);
+                parse_endpoints_spec(
+                    spec->at("endpoints").get_ref<const std::string&>(), cfg, cluster_explicit);
             } else if (spec->contains("endpoint") && spec->at("endpoint").is_string()) {
-                parse_endpoints_spec(spec->at("endpoint").get<std::string>(), cfg);
+                parse_endpoints_spec(
+                    spec->at("endpoint").get_ref<const std::string&>(), cfg, cluster_explicit);
             } else if (spec->contains("zmq_endpoint") && spec->at("zmq_endpoint").is_string()) {
-                parse_endpoints_spec(spec->at("zmq_endpoint").get<std::string>(), cfg);
+                parse_endpoints_spec(
+                    spec->at("zmq_endpoint").get_ref<const std::string&>(), cfg, cluster_explicit);
             }
         }
         if (spec->contains("federation") && spec->at("federation").is_array()) {
             for (const auto& f : spec->at("federation")) {
                 if (!f.is_object()) continue;
-                irods::morphekvg_catalog::FederatedZone fz;
-                fz.name = f.value("name", std::string{});
-                fz.cluster_id = static_cast<uint16_t>(f.value("id", 0));
-                fz.endpoint = f.value("endpoint", std::string{});
-                if (!fz.endpoint.empty()) {
-                    cfg.federated_zones.push_back(std::move(fz));
+                if (!f.contains("endpoint") || !f.at("endpoint").is_string()) continue;
+                const std::string ep = trim_ws(f.at("endpoint").get_ref<const std::string&>());
+                if (ep.empty()) continue;
+                if (!f.contains("id") || !f.at("id").is_number_integer()) continue;
+                const int64_t cid = f.at("id").get<int64_t>();
+                if (cid < 1 || cid > 65535) continue;
+
+                std::string fname = "cluster_" + std::to_string(cid);
+                if (f.contains("name") && f.at("name").is_string() &&
+                    !f.at("name").get_ref<const std::string&>().empty()) {
+                    fname = f.at("name").get<std::string>();
                 }
+                add_federated_zone_unique(
+                    cfg.federated_zones,
+                    irods::morphekvg_catalog::FederatedZone{
+                        std::move(fname),
+                        static_cast<uint16_t>(cid),
+                        ep,
+                    });
             }
         }
     } catch (...) {
@@ -291,26 +336,13 @@ void apply_server_config_fallback(irods::morphekvg_catalog::CatalogConfig& cfg,
 } // namespace
 
 // ============================================================================
-// Fork-Safety Registry & Config Loader
+// Fork-Safety & Config Loader
 // ============================================================================
 
-void register_active_state(PluginState* state) {
-    if (state == nullptr) return;
-    ensure_atfork_registered();
-    std::lock_guard<std::mutex> lock(g_registry_mu);
-    auto it = std::lower_bound(g_active_states.begin(), g_active_states.end(), state);
-    if (it == g_active_states.end() || *it != state) {
-        g_active_states.insert(it, state);
-    }
-}
-
-void unregister_active_state(PluginState* state) {
-    if (state == nullptr) return;
-    std::lock_guard<std::mutex> lock(g_registry_mu);
-    auto it = std::lower_bound(g_active_states.begin(), g_active_states.end(), state);
-    if (it != g_active_states.end() && *it == state) {
-        g_active_states.erase(it);
-    }
+void ensure_atfork_registered() {
+    std::call_once(g_atfork_once, []() {
+        (void)::pthread_atfork(nullptr, nullptr, atfork_child);
+    });
 }
 
 irods::morphekvg_catalog::CatalogConfig load_catalog_config(const std::string& context_str) {
@@ -322,30 +354,30 @@ irods::morphekvg_catalog::CatalogConfig load_catalog_config(const std::string& c
     cfg.default_resource = "demoResc";
     cfg.rpc_timeout_ms = 30000;
 
-    bool env_set_endpoints = false;
-    bool env_set_zone = false;
-    bool env_set_cluster = false;
-    bool env_set_timeout = false;
+    bool set_endpoints = false;
+    bool set_zone = false;
+    bool set_cluster = false;
+    bool set_timeout = false;
 
-    // 1. Optional context string overrides (lowest priority before env)
-    parse_context_string(context_str, cfg);
+    // 1. Context string overrides (precedence: env > context_str > server_config.json > default)
+    parse_context_string(context_str, cfg, set_endpoints, set_zone, set_cluster, set_timeout);
 
-    // 2. Environment variable overrides
+    // 2. Environment variable overrides (highest precedence)
     if (const char* cid_env = std::getenv("IRODS_MORPHEKVG_CLUSTER_ID");
         cid_env != nullptr && *cid_env != '\0') {
         uint32_t cid = 0;
         const std::string_view sv(cid_env);
         const auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), cid);
-        if (ec == std::errc{} && p == sv.data() + sv.size() && cid > 0 && cid <= 65535) {
+        if (ec == std::errc{} && p == sv.data() + sv.size() && cid >= 1 && cid <= 65535) {
             cfg.local_cluster_id = static_cast<uint16_t>(cid);
-            env_set_cluster = true;
+            set_cluster = true;
         }
     }
 
     if (const char* zone_env = std::getenv("IRODS_MORPHEKVG_ZONE");
         zone_env != nullptr && *zone_env != '\0') {
         cfg.local_zone_name = zone_env;
-        env_set_zone = true;
+        set_zone = true;
     }
 
     if (const char* timeout_env = std::getenv("IRODS_MORPHEKVG_TIMEOUT_MS");
@@ -355,43 +387,106 @@ irods::morphekvg_catalog::CatalogConfig load_catalog_config(const std::string& c
         const auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), ms);
         if (ec == std::errc{} && p == sv.data() + sv.size() && ms > 0) {
             cfg.rpc_timeout_ms = ms;
-            env_set_timeout = true;
+            set_timeout = true;
         }
     }
 
     if (const char* eps_env = std::getenv("IRODS_MORPHEKVG_ENDPOINTS");
         eps_env != nullptr && *eps_env != '\0') {
-        parse_endpoints_spec(eps_env, cfg);
-        env_set_endpoints = true;
+        if (parse_endpoints_spec(eps_env, cfg, set_cluster)) {
+            set_endpoints = true;
+        }
     }
 
-    // 3. Fallback to server_config.json for anything not specified via env
-    apply_server_config_fallback(cfg, env_set_endpoints, env_set_zone, env_set_cluster, env_set_timeout);
+    // 3. Fallback to server_config.json only for fields not specified by env or context_str
+    apply_server_config_fallback(cfg, set_endpoints, set_zone, set_cluster, set_timeout);
 
     return cfg;
 }
 
-irods::error ensure_connected(PluginState& state) {
-    std::lock_guard<std::mutex> lock(state.mu);
-    if (state.store && state.connected) {
-        return SUCCESS();
-    }
-    try {
-        state.config = load_catalog_config(state.context_string);
-        if (!state.store) {
-            state.store = std::make_unique<irods::morphekvg_catalog::CatalogStore>(state.config);
-        }
-        auto err = state.store->connect();
-        if (!err.ok()) {
+irods::error ensure_connected(
+    PluginState& state,
+    std::shared_ptr<irods::morphekvg_catalog::CatalogStore>* out_store) {
+    const pid_t cur_pid = ::getpid();
+    const uint64_t cur_gen = g_fork_generation.load(std::memory_order_acquire);
+
+    std::shared_ptr<irods::morphekvg_catalog::CatalogStore> candidate;
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        const bool forked = (state.last_pid != 0 && state.last_pid != cur_pid) ||
+                            (state.seen_fork_gen != cur_gen);
+        if (forked) {
+            if (state.store) {
+                state.store->reset_after_fork();
+            }
             state.connected = false;
+            state.last_pid = cur_pid;
+            state.seen_fork_gen = cur_gen;
+            state.session_ticket.clear();
+            state.session_client_addr.clear();
+            state.session_client_user.clear();
+            state.session_client_zone.clear();
+            state.prev_chal_sig.clear();
+        } else if (state.last_pid == 0) {
+            state.last_pid = cur_pid;
+            state.seen_fork_gen = cur_gen;
+        }
+
+        if (state.store && state.connected) {
+            if (out_store != nullptr) {
+                *out_store = state.store;
+            }
+            return SUCCESS();
+        }
+
+        if (!state.store) {
+            state.config = load_catalog_config(state.context_string);
+            state.store = std::make_shared<irods::morphekvg_catalog::CatalogStore>(state.config);
+        }
+        candidate = state.store;
+    }
+
+    // Perform network RPC connect() outside state.mu to avoid blocking concurrent threads.
+    try {
+        auto err = candidate->connect();
+        if (!err.ok()) {
+            std::lock_guard<std::mutex> lock(state.mu);
+            if (state.store == candidate) {
+                state.connected = false;
+            }
             return ERROR(SYS_LIBRARY_ERROR,
                          "Failed to connect MorpheKVG CatalogStore: " + err.result());
         }
-        state.connected = true;
+        {
+            std::lock_guard<std::mutex> lock(state.mu);
+            if (state.store == candidate) {
+                state.connected = true;
+                state.last_pid = cur_pid;
+                state.seen_fork_gen = cur_gen;
+            }
+        }
+        if (out_store != nullptr) {
+            *out_store = std::move(candidate);
+        }
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        std::lock_guard<std::mutex> lock(state.mu);
+        if (state.store == candidate) {
+            state.connected = false;
+        }
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
-        state.connected = false;
+        std::lock_guard<std::mutex> lock(state.mu);
+        if (state.store == candidate) {
+            state.connected = false;
+        }
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(state.mu);
+        if (state.store == candidate) {
+            state.connected = false;
+        }
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error connecting MorpheKVG CatalogStore");
     }
 }
 
@@ -405,22 +500,21 @@ irods::error get_plugin_state(irods::plugin_context& ctx,
 }
 
 irods::error get_catalog_store(irods::plugin_context& ctx,
-                               irods::morphekvg_catalog::CatalogStore*& out_store,
+                               std::shared_ptr<irods::morphekvg_catalog::CatalogStore>& out_store,
                                std::shared_ptr<PluginState>* out_state) {
-    out_store = nullptr;
+    out_store.reset();
     std::shared_ptr<PluginState> state;
     auto err = get_plugin_state(ctx, state);
     if (!err.ok()) {
         return err;
     }
-    err = ensure_connected(*state);
+    err = ensure_connected(*state, &out_store);
     if (!err.ok()) {
         return err;
     }
-    if (!state->store) {
+    if (!out_store) {
         return ERROR(SYS_LIBRARY_ERROR, "MorpheKVG CatalogStore unavailable");
     }
-    out_store = state->store.get();
     if (out_state != nullptr) {
         *out_state = std::move(state);
     }
@@ -584,7 +678,7 @@ std::string resolve_zone_from_ctx(irods::plugin_context& ctx,
 }
 
 std::string resolve_user_from_ctx(irods::plugin_context& ctx, const PluginState& state) {
-    if (ctx.comm() != nullptr && ctx.comm()->clientUser.userName[0] != '\0') {
+    if (ctx.comm() != nullptr) {
         return safe_string(ctx.comm()->clientUser.userName);
     }
     return state.config.admin_user.empty() ? std::string("rods") : state.config.admin_user;
@@ -594,7 +688,7 @@ bool is_privileged_ctx(irods::plugin_context& ctx) noexcept {
     if (ctx.comm() == nullptr) {
         return true;
     }
-    return irods::is_privileged_client(*ctx.comm());
+    return irods::is_privileged_client(*ctx.comm()) && irods::is_privileged_proxy(*ctx.comm());
 }
 
 int decode_obfuscated_password(irods::plugin_context& ctx,
@@ -606,10 +700,19 @@ int decode_obfuscated_password(irods::plugin_context& ctx,
     if (encoded == nullptr || out_buf == nullptr || out_cap == 0) {
         return CAT_INVALID_ARGUMENT;
     }
+    // Bound encoded length BEFORE obfDecodeByKeyV2 to guarantee zero stack overflow.
+    if (::strnlen(encoded, MAX_PASSWORD_LEN + 1) >= static_cast<size_t>(MAX_PASSWORD_LEN)) {
+        return CAT_PASSWORD_ENCODING_ERROR;
+    }
+
     const std::string caller_user = resolve_user_from_ctx(ctx, state);
+    if (caller_user.empty()) {
+        return CAT_INVALID_AUTHENTICATION;
+    }
     const std::string caller_zone = resolve_zone_from_ctx(ctx, store);
 
     std::string stored_caller_pw;
+    ScrubString scrub_stored{stored_caller_pw};
     int priv = 0;
     auto err = store.get_user_password_and_priv(caller_user, caller_zone, stored_caller_pw, priv);
     if (!err.ok()) {
@@ -618,6 +721,8 @@ int decode_obfuscated_password(irods::plugin_context& ctx,
 
     char password[MAX_PASSWORD_LEN + 2]{};
     char decoded[MAX_PASSWORD_LEN + 32]{};
+    ScrubBuffer scrub_pw{password, sizeof(password)};
+    ScrubBuffer scrub_dec{decoded, sizeof(decoded)};
     std::strncpy(password, stored_caller_pw.c_str(), MAX_PASSWORD_LEN);
 
     std::string chal_sig;
@@ -630,22 +735,22 @@ int decode_obfuscated_password(irods::plugin_context& ctx,
                      password,
                      const_cast<char*>(chal_sig.c_str()),
                      decoded);
-    std::memset(password, 0, sizeof(password));
 
-    const size_t len1 = std::strlen(decoded);
+    const size_t len1 = ::strnlen(decoded, sizeof(decoded));
+    if (len1 >= sizeof(decoded)) {
+        return CAT_PASSWORD_ENCODING_ERROR;
+    }
     static constexpr char kRandPad[] = "1gCBizHWbwIYyWLo";
     if (char* pad = std::strstr(decoded, kRandPad); pad != nullptr) {
         *pad = '\0';
     }
     const size_t len2 = std::strlen(decoded);
     if (len2 > static_cast<size_t>(MAX_PASSWORD_LEN - 5) && len2 == len1) {
-        std::memset(decoded, 0, sizeof(decoded));
         return CAT_PASSWORD_ENCODING_ERROR;
     }
 
     std::strncpy(out_buf, decoded, out_cap - 1);
     out_buf[out_cap - 1] = '\0';
-    std::memset(decoded, 0, sizeof(decoded));
     return 0;
 }
 
@@ -657,11 +762,13 @@ class morphekvg_database_plugin : public irods::database {
 public:
     morphekvg_database_plugin(const std::string& inst_name, const std::string& ctx_str)
         : irods::database(inst_name, ctx_str) {
+        ensure_atfork_registered();
         state_ = std::make_shared<PluginState>();
         state_->instance_name = inst_name;
         state_->context_string = ctx_str;
         state_->config = load_catalog_config(ctx_str);
-        register_active_state(state_.get());
+        state_->last_pid = ::getpid();
+        state_->seen_fork_gen = g_fork_generation.load(std::memory_order_acquire);
 
         (void)properties_.set<std::shared_ptr<PluginState>>(kPluginStateProp, state_);
         set_start_operation(db_maintenance_start_op);
@@ -670,15 +777,22 @@ public:
         register_all_operations();
     }
 
+    morphekvg_database_plugin(const morphekvg_database_plugin&) = delete;
+    morphekvg_database_plugin& operator=(const morphekvg_database_plugin&) = delete;
+    morphekvg_database_plugin(morphekvg_database_plugin&&) = delete;
+    morphekvg_database_plugin& operator=(morphekvg_database_plugin&&) = delete;
+
     ~morphekvg_database_plugin() override {
         if (state_) {
-            unregister_active_state(state_.get());
-            std::lock_guard<std::mutex> lock(state_->mu);
-            if (state_->store) {
-                state_->store->disconnect();
-                state_->store.reset();
+            std::shared_ptr<irods::morphekvg_catalog::CatalogStore> old_store;
+            {
+                std::lock_guard<std::mutex> lock(state_->mu);
+                old_store = std::move(state_->store);
+                state_->connected = false;
             }
-            state_->connected = false;
+            if (old_store) {
+                old_store->disconnect();
+            }
         }
     }
 
@@ -716,6 +830,10 @@ private:
                                 const irods::experimental::genquery2::options*,
                                 char**)>(db_execute_genquery2_op));
 
+        // Contract note: In iRODS 6, `chl_atomic_apply_operations` lowers DML batches to a
+        // Dendron AST and routes through `DATABASE_OP_EXECUTE_DENDRON_AST` (with admin_mode).
+        // `DATABASE_OP_ATOMIC_APPLY` is retained for direct `const std::vector<dml::operation_type>*`
+        // callers/tests and enforces `is_privileged_ctx(ctx)` whenever a client RsComm is present.
         add_operation<const std::vector<irods::experimental::dml::operation_type>*>(
             DATABASE_OP_ATOMIC_APPLY,
             std::function<error(plugin_context&,
@@ -1069,5 +1187,9 @@ private:
 
 extern "C" irods::database* plugin_factory(const std::string& _inst_name,
                                            const std::string& _context) {
-    return new irods::morphekvg_plugin::morphekvg_database_plugin(_inst_name, _context);
+    try {
+        return new irods::morphekvg_plugin::morphekvg_database_plugin(_inst_name, _context);
+    } catch (...) {
+        return nullptr;
+    }
 }

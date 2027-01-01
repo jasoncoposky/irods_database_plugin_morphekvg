@@ -31,14 +31,11 @@ std::string build_query_cache_key(const compiler::CompiledQuery& compiled,
 
     if (opts == nullptr) {
         key.append("adm:null:");
-    } else if (opts->admin_mode) {
-        key.append("adm:1:");
-        append_len_prefixed(key, opts->user_name);
-        append_len_prefixed(key, opts->user_zone);
     } else {
-        key.append("adm:0:");
+        key.append(opts->admin_mode ? "adm:1:" : "adm:0:");
         append_len_prefixed(key, opts->user_name);
         append_len_prefixed(key, opts->user_zone);
+        append_len_prefixed(key, opts->session_ticket);
     }
 
     key.push_back(compiled.is_distinct ? 'D' : 'd');
@@ -373,9 +370,12 @@ static irods::error execute_compiled_query_impl(
     CatalogImpl& impl,
     const compiler::CompiledQuery& compiled,
     const irods::experimental::genquery2::options* opts,
-    morphe::Buffer& out_buf) {
-    // 0. Fail-closed authorization check for non-admin queries with missing user_name
-    if (opts != nullptr && !opts->admin_mode && opts->user_name.empty()) {
+    morphe::Buffer& out_buf,
+    std::string_view client_host = {}) {
+    const bool has_session_ticket = (opts != nullptr && !opts->session_ticket.empty());
+
+    // 0. Fail-closed authorization check for non-admin queries with missing user_name & ticket
+    if (opts != nullptr && !opts->admin_mode && opts->user_name.empty() && !has_session_ticket) {
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
                      "Non-admin query requires a non-empty user_name");
     }
@@ -387,9 +387,10 @@ static irods::error execute_compiled_query_impl(
     }
 
     // 2. Opt-in local query cache check (disabled by default for immediate cross-process
-    //    consistency; NEVER caches non-admin ACL queries!)
+    //    consistency; NEVER caches non-admin or session-ticket queries!)
     const bool is_non_admin_query = (opts != nullptr && !opts->admin_mode);
-    const bool use_cache = impl.cfg.enable_local_cache && !is_non_admin_query;
+    const bool use_cache =
+        impl.cfg.enable_local_cache && !is_non_admin_query && !has_session_ticket;
     const uint64_t gen = use_cache ? CatalogStore::get_write_generation() : 0;
     std::string cache_key;
     if (use_cache) {
@@ -408,21 +409,31 @@ static irods::error execute_compiled_query_impl(
     std::string acl_entity_name;
 
     if (compiled.requires_acl_filter && is_non_admin_query) {
-        int priv = 0;
-        auto auth_err = store.check_auth(opts->user_name, opts->user_zone, priv);
-        if (!auth_err.ok()) {
-            if (auth_err.code() == CAT_INVALID_USER) {
-                detail::make_empty_rows_buffer(out_buf);
-                return SUCCESS();
+        bool user_is_local_admin = false;
+        if (!opts->user_name.empty()) {
+            int priv = 0;
+            auto auth_err = store.check_auth(opts->user_name, opts->user_zone, priv);
+            if (!auth_err.ok()) {
+                if (auth_err.code() == CAT_INVALID_USER) {
+                    if (!has_session_ticket) {
+                        detail::make_empty_rows_buffer(out_buf);
+                        return SUCCESS();
+                    }
+                } else {
+                    return auth_err;
+                }
+            } else if (priv >= LOCAL_PRIV_USER_AUTH) {
+                user_is_local_admin = true;
+            } else {
+                acl_user_sid = store.resolve_user(opts->user_name, opts->user_zone);
+                if (acl_user_sid == 0 && !has_session_ticket) {
+                    detail::make_empty_rows_buffer(out_buf);
+                    return SUCCESS();
+                }
             }
-            return auth_err;
         }
-        if (priv < LOCAL_PRIV_USER_AUTH) {
-            acl_user_sid = store.resolve_user(opts->user_name, opts->user_zone);
-            if (acl_user_sid == 0) {
-                detail::make_empty_rows_buffer(out_buf);
-                return SUCCESS();
-            }
+
+        if (!user_is_local_admin) {
             bool has_data = (compiled.root_alias == "DataObject");
             bool has_coll = (compiled.root_alias == "Collection");
             for (const auto& st : compiled.steps) {
@@ -533,13 +544,26 @@ static irods::error execute_compiled_query_impl(
                     allowed = pit->second;
                 } else {
                     const snowflake_id_t target_sid = store.make_id(acl_entity_type, *obj_id);
-                    auto perr = store.check_permission(
-                        acl_user_sid, target_sid, "read_object", allowed, true);
-                    if (!perr.ok()) {
-                        if (perr.code() == CAT_INVALID_USER) {
-                            allowed = false;
-                        } else {
-                            return perr;
+                    if (acl_user_sid != 0) {
+                        auto perr = store.check_permission(
+                            acl_user_sid, target_sid, "read_object", allowed, true);
+                        if (!perr.ok()) {
+                            if (perr.code() == CAT_INVALID_USER) {
+                                allowed = false;
+                            } else {
+                                return perr;
+                            }
+                        }
+                    }
+                    if (!allowed && has_session_ticket) {
+                        auto terr = store.check_ticket_access(
+                            opts->session_ticket,
+                            target_sid,
+                            "read_object",
+                            opts->user_name,
+                            client_host);
+                        if (terr.ok()) {
+                            allowed = true;
                         }
                     }
                     perm_cache[*obj_id] = allowed;
@@ -724,7 +748,8 @@ irods::error CatalogStore::execute_dendron_query(
     const dendron::AstModule& ast,
     const irods::experimental::genquery2::options* opts,
     morphe::Buffer& out_buf,
-    const std::vector<uint64_t>& explicit_starts) {
+    const std::vector<uint64_t>& explicit_starts,
+    std::string_view client_host) {
     compiler::CompiledQuery compiled;
     try {
         compiled = impl_->query_compiler.compile_select(ast, opts, explicit_starts);
@@ -733,14 +758,15 @@ irods::error CatalogStore::execute_dendron_query(
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
     }
-    return execute_compiled_query_impl(*this, *impl_, compiled, opts, out_buf);
+    return execute_compiled_query_impl(*this, *impl_, compiled, opts, out_buf, client_host);
 }
 
 irods::error CatalogStore::execute_dendron_query_to_resultset(
     const dendron::AstModule& ast,
     ResultSet& out_rs,
     const irods::experimental::genquery2::options* opts,
-    const std::vector<uint64_t>& explicit_starts) {
+    const std::vector<uint64_t>& explicit_starts,
+    std::string_view client_host) {
     out_rs.clear();
     compiler::CompiledQuery compiled;
     try {
@@ -752,7 +778,7 @@ irods::error CatalogStore::execute_dendron_query_to_resultset(
     }
 
     morphe::Buffer buf;
-    auto err = execute_compiled_query_impl(*this, *impl_, compiled, opts, buf);
+    auto err = execute_compiled_query_impl(*this, *impl_, compiled, opts, buf, client_host);
     if (!err.ok()) {
         return err;
     }

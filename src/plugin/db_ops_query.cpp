@@ -11,14 +11,39 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <strings.h>
 #include <vector>
 
 namespace irods::morphekvg_plugin {
 
 using namespace irods::morphekvg_catalog;
 namespace gq2 = irods::experimental::genquery2;
+
+namespace {
+
+struct ScrubBuffer {
+    void* ptr;
+    size_t len;
+    ~ScrubBuffer() {
+        if (ptr != nullptr && len > 0) {
+            ::explicit_bzero(ptr, len);
+        }
+    }
+};
+
+struct ScrubString {
+    std::string& str;
+    ~ScrubString() {
+        if (!str.empty()) {
+            ::explicit_bzero(str.data(), str.size());
+        }
+    }
+};
+
+} // namespace
 
 // ============================================================================
 // Canonical Phase 2/3 Dendron AST Execution Op
@@ -54,7 +79,7 @@ irods::error db_execute_dendron_ast_op(irods::plugin_context& ctx,
             }
         }
 
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         std::shared_ptr<PluginState> state;
         if (auto err = get_catalog_store(ctx, store, &state); !err.ok()) {
             return err;
@@ -69,15 +94,23 @@ irods::error db_execute_dendron_ast_op(irods::plugin_context& ctx,
             gq2::options eff_opts = (opts != nullptr) ? *opts : gq2::options{};
             std::string owned_user_name;
             std::string owned_user_zone;
-            if (eff_opts.user_name.empty() && ctx.comm() != nullptr &&
-                ctx.comm()->clientUser.userName[0] != '\0') {
-                owned_user_name = safe_string(ctx.comm()->clientUser.userName);
-                eff_opts.user_name = owned_user_name;
-            }
-            if (eff_opts.user_zone.empty() && ctx.comm() != nullptr &&
-                ctx.comm()->clientUser.rodsZone[0] != '\0') {
-                owned_user_zone = safe_string(ctx.comm()->clientUser.rodsZone);
-                eff_opts.user_zone = owned_user_zone;
+            if (ctx.comm() != nullptr && ctx.comm()->clientUser.userName[0] != '\0') {
+                // Prevent non-admin callers from spoofing opts->user_name / opts->user_zone.
+                const bool pin_non_admin = (!is_privileged_ctx(ctx) && !eff_opts.admin_mode);
+                if (pin_non_admin || eff_opts.user_name.empty()) {
+                    owned_user_name = safe_string(ctx.comm()->clientUser.userName);
+                    eff_opts.user_name = owned_user_name;
+                }
+                if (pin_non_admin) {
+                    owned_user_zone = (ctx.comm()->clientUser.rodsZone[0] != '\0')
+                                          ? safe_string(ctx.comm()->clientUser.rodsZone)
+                                          : store->get_local_zone_name();
+                    eff_opts.user_zone = owned_user_zone;
+                } else if (eff_opts.user_zone.empty() &&
+                           ctx.comm()->clientUser.rodsZone[0] != '\0') {
+                    owned_user_zone = safe_string(ctx.comm()->clientUser.rodsZone);
+                    eff_opts.user_zone = owned_user_zone;
+                }
             }
 
             std::string active_ticket;
@@ -91,6 +124,9 @@ irods::error db_execute_dendron_ast_op(irods::plugin_context& ctx,
                 client_addr = state->session_client_addr;
                 session_user = state->session_client_user;
             }
+            if (client_addr.empty() && ctx.comm() != nullptr && ctx.comm()->clientAddr[0] != '\0') {
+                client_addr = safe_string(ctx.comm()->clientAddr);
+            }
             if (!active_ticket.empty()) {
                 const std::string tuser =
                     !eff_opts.user_name.empty() ? std::string(eff_opts.user_name) : session_user;
@@ -98,10 +134,16 @@ irods::error db_execute_dendron_ast_op(irods::plugin_context& ctx,
                 if (!terr.ok()) {
                     return terr;
                 }
-                eff_opts.admin_mode = true;
+                // Scoped ticket authorization: pass validated session_ticket into ACL post-filter,
+                // NEVER escalate eff_opts.admin_mode!
+                eff_opts.session_ticket = active_ticket;
+                if (eff_opts.user_name.empty() && !session_user.empty()) {
+                    owned_user_name = session_user;
+                    eff_opts.user_name = owned_user_name;
+                }
             }
 
-            return store->execute_dendron_query(*ast, &eff_opts, *output);
+            return store->execute_dendron_query(*ast, &eff_opts, *output, {}, client_addr);
         }
 
         if (kind == gq2::dendron_statement_kind::dml_batch) {
@@ -136,9 +178,10 @@ irods::error db_execute_genquery2_buffer_op(irods::plugin_context& ctx,
     try {
         const auto ast_res = gq2::to_dendron_ast(*stmt);
         if (!ast_res.ok()) {
-            const std::string msg = !ast_res.diagnostics().empty()
-                                        ? ast_res.diagnostics().front().message
-                                        : std::string("Failed to lower GenQuery2 statement to Dendron AST");
+            const std::string msg =
+                !ast_res.diagnostics().empty()
+                    ? ast_res.diagnostics().front().message
+                    : std::string("Failed to lower GenQuery2 statement to Dendron AST");
             return ERROR(SYS_INVALID_INPUT_PARAM, msg);
         }
         return db_execute_dendron_ast_op(ctx, &ast_res.value(), opts, output);
@@ -200,7 +243,7 @@ irods::error db_specific_query_op(irods::plugin_context& ctx,
     }
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
@@ -278,8 +321,12 @@ irods::error db_specific_query_op(irods::plugin_context& ctx,
         result->continueInx = 0;
         result->totalRowCount = 0;
         return ERROR(CAT_NO_ROWS_FOUND, "CAT_NO_ROWS_FOUND");
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_specific_query_op");
     }
 }
 
@@ -303,7 +350,7 @@ irods::error db_check_auth_op(irods::plugin_context& ctx,
     *client_priv_level = NO_USER_AUTH;
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         std::shared_ptr<PluginState> state;
         if (auto err = get_catalog_store(ctx, store, &state); !err.ok()) {
             return err;
@@ -317,6 +364,7 @@ irods::error db_check_auth_op(irods::plugin_context& ctx,
         }
 
         char md5_buf[CHALLENGE_LEN + MAX_PASSWORD_LEN + 2]{};
+        ScrubBuffer scrub_md5{md5_buf, sizeof(md5_buf)};
         std::strncpy(md5_buf, challenge, CHALLENGE_LEN);
 
         char chal_sig[64]{};
@@ -356,6 +404,7 @@ irods::error db_check_auth_op(irods::plugin_context& ctx,
         const bool is_anonymous = (user_name == ANONYMOUS_USER);
 
         std::string stored_pw;
+        ScrubString scrub_stored{stored_pw};
         int priv = 0;
         auto pw_err = store->get_user_password_and_priv(user_name, zone_name, stored_pw, priv);
         if (!pw_err.ok()) {
@@ -363,11 +412,16 @@ irods::error db_check_auth_op(irods::plugin_context& ctx,
         }
 
         if (!is_anonymous) {
-            std::memset(md5_buf, 0, sizeof(md5_buf));
+            if (::strnlen(response, RESPONSE_LEN) != static_cast<size_t>(RESPONSE_LEN)) {
+                return ERROR(CAT_INVALID_AUTHENTICATION, "Authentication failed");
+            }
+
+            ::explicit_bzero(md5_buf, sizeof(md5_buf));
             std::strncpy(md5_buf, challenge, CHALLENGE_LEN);
             std::strncpy(md5_buf + CHALLENGE_LEN, stored_pw.c_str(), MAX_PASSWORD_LEN);
 
             char digest[RESPONSE_LEN + 2]{};
+            ScrubBuffer scrub_digest{digest, sizeof(digest)};
             obfMakeOneWayHash(hash_type,
                               reinterpret_cast<unsigned char*>(md5_buf),
                               CHALLENGE_LEN + MAX_PASSWORD_LEN,
@@ -379,23 +433,43 @@ irods::error db_check_auth_op(irods::plugin_context& ctx,
                 }
             }
 
-            bool ok = true;
+            unsigned char diff = 0;
             for (int i = 0; i < RESPONSE_LEN; ++i) {
-                if (response[i] != digest[i]) {
-                    ok = false;
-                    break;
-                }
+                diff |= static_cast<unsigned char>(response[i]) ^
+                        static_cast<unsigned char>(digest[i]);
             }
-            if (!ok) {
+            if (diff != 0) {
                 return ERROR(CAT_INVALID_AUTHENTICATION, "Authentication failed");
             }
         }
 
+        int client_priv = priv;
+        if (ctx.comm() != nullptr && ctx.comm()->clientUser.userName[0] != '\0') {
+            const std::string client_user = safe_string(ctx.comm()->clientUser.userName);
+            const std::string client_zone =
+                (ctx.comm()->clientUser.rodsZone[0] != '\0')
+                    ? safe_string(ctx.comm()->clientUser.rodsZone)
+                    : store->get_local_zone_name();
+            if (client_user != user_name || client_zone != zone_name) {
+                int looked_up_priv = NO_USER_AUTH;
+                auto cerr = store->check_auth(client_user, client_zone, looked_up_priv);
+                if (!cerr.ok()) {
+                    return ERROR(CAT_INVALID_USER,
+                                 "Client user lookup failed during proxy authentication");
+                }
+                client_priv = looked_up_priv;
+            }
+        }
+
         *user_priv_level = priv;
-        *client_priv_level = priv;
+        *client_priv_level = client_priv;
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_auth_op");
     }
 }
 
@@ -410,7 +484,7 @@ irods::error db_check_auth_credentials_op(irods::plugin_context& ctx,
     *out_correct = -1;
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         std::shared_ptr<PluginState> state;
         if (auto err = get_catalog_store(ctx, store, &state); !err.ok()) {
             return err;
@@ -423,15 +497,16 @@ irods::error db_check_auth_credentials_op(irods::plugin_context& ctx,
         }
 
         std::string candidate_pw;
+        ScrubString scrub_cand{candidate_pw};
         if (!chal_sig.empty()) {
             char decoded[MAX_PASSWORD_LEN + 32]{};
+            ScrubBuffer scrub_dec{decoded, sizeof(decoded)};
             const int ec = decode_obfuscated_password(
                 ctx, *state, *store, password, decoded, sizeof(decoded));
             if (ec < 0) {
                 return ERROR(ec, "Password decode error");
             }
             candidate_pw = decoded;
-            std::memset(decoded, 0, sizeof(decoded));
         } else {
             candidate_pw = safe_string(password);
         }
@@ -441,8 +516,12 @@ irods::error db_check_auth_credentials_op(irods::plugin_context& ctx,
             safe_string(username), safe_string(zone), candidate_pw, correct);
         *out_correct = correct ? 1 : 0;
         return err;
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_auth_credentials_op");
     }
 }
 
@@ -455,14 +534,15 @@ irods::error db_check_password_op(irods::plugin_context& ctx,
     *out_valid = 0;
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         const auto j = nlohmann::json::parse(json_input);
         const std::string uname = j.at("user_name").get<std::string>();
         const std::string zname = j.value("zone_name", store->get_local_zone_name());
-        const std::string pw = j.at("password").get<std::string>();
+        std::string pw = j.at("password").get<std::string>();
+        ScrubString scrub_pw{pw};
 
         bool correct = false;
         auto err = store->check_auth_credentials(uname, zname, pw, correct);
@@ -473,8 +553,12 @@ irods::error db_check_password_op(irods::plugin_context& ctx,
         return SUCCESS();
     } catch (const nlohmann::json::exception& e) {
         return ERROR(CAT_INVALID_ARGUMENT, e.what());
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_password_op");
     }
 }
 
@@ -491,7 +575,7 @@ irods::error db_check_and_get_object_id_op(irods::plugin_context& ctx,
     }
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         std::shared_ptr<PluginState> state;
         if (auto err = get_catalog_store(ctx, store, &state); !err.ok()) {
             return err;
@@ -544,8 +628,12 @@ irods::error db_check_and_get_object_id_op(irods::plugin_context& ctx,
         }
         return allowed ? SUCCESS()
                        : ERROR(CAT_NO_ACCESS_PERMISSION, "Access denied for user " + user_name);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_and_get_object_id_op");
     }
 }
 
@@ -557,7 +645,7 @@ irods::error db_check_data_object_access_op(irods::plugin_context& ctx,
     }
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         std::shared_ptr<PluginState> state;
         if (auto err = get_catalog_store(ctx, store, &state); !err.ok()) {
             return err;
@@ -568,7 +656,8 @@ irods::error db_check_data_object_access_op(irods::plugin_context& ctx,
                                          : std::string("read_object");
         const std::string user_name = resolve_user_from_ctx(ctx, *state);
         const std::string user_zone = resolve_zone_from_ctx(ctx, *store);
-        const snowflake_id_t dsid = store->make_id(EntityType::DataObject, static_cast<uint64_t>(data_id));
+        const snowflake_id_t dsid =
+            store->make_id(EntityType::DataObject, static_cast<uint64_t>(data_id));
 
         std::string ticket;
         std::string caddr;
@@ -599,8 +688,12 @@ irods::error db_check_data_object_access_op(irods::plugin_context& ctx,
         return allowed ? SUCCESS()
                        : ERROR(CAT_NO_ACCESS_PERMISSION,
                                "User does not have permission to access data object");
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_data_object_access_op");
     }
 }
 
@@ -614,7 +707,7 @@ irods::error db_check_permission_to_modify_data_object_op(irods::plugin_context&
     }
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         std::shared_ptr<PluginState> state;
         if (auto err = get_catalog_store(ctx, store, &state); !err.ok()) {
             return err;
@@ -635,8 +728,13 @@ irods::error db_check_permission_to_modify_data_object_op(irods::plugin_context&
         return allowed ? SUCCESS()
                        : ERROR(CAT_NO_ACCESS_PERMISSION,
                                "User does not have permission to modify data object");
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR,
+                     "Unknown error in db_check_permission_to_modify_data_object_op");
     }
 }
 
@@ -649,13 +747,17 @@ irods::error db_get_hierarchy_for_resc_op(irods::plugin_context& ctx,
     }
 
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->get_hierarchy_for_resource(*resc_name, *out_hierarchy);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_get_hierarchy_for_resc_op");
     }
 }
 

@@ -197,4 +197,124 @@ TEST_F(PluginIdentityTest, ChallengeAuthCredentialsPasswordsAndSessionTokens) {
     EXPECT_EQ(valid_pw, 0);
 }
 
+TEST_F(PluginIdentityTest, ProxyCheckAuthNonAdminModUserAndSessionTokenInterop) {
+    ASSERT_TRUE(register_user("bob", "rodsuser", "tempZone").ok());
+    ASSERT_TRUE(register_user("carol", "rodsuser", "tempZone").ok());
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_MOD_USER, "rods", "password-unobfuscated", "rodsAdminPw").ok());
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_MOD_USER, "bob", "password-unobfuscated", "bobPw123").ok());
+
+    // 1. Proxy vs Client CHECK_AUTH: rodsadmin proxying for rodsuser bob
+    static constexpr char kChallengeLiteral[CHALLENGE_LEN + 1] =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    char challenge[CHALLENGE_LEN + 1]{};
+    std::memcpy(challenge, kChallengeLiteral, CHALLENGE_LEN);
+    char md5_buf[CHALLENGE_LEN + MAX_PASSWORD_LEN + 2]{};
+    std::memcpy(md5_buf, challenge, CHALLENGE_LEN);
+    std::strncpy(md5_buf + CHALLENGE_LEN, "rodsAdminPw", MAX_PASSWORD_LEN);
+    char response[RESPONSE_LEN + 2]{};
+    obfMakeOneWayHash(HASH_TYPE_MD5,
+                      reinterpret_cast<unsigned char*>(md5_buf),
+                      CHALLENGE_LEN + MAX_PASSWORD_LEN,
+                      reinterpret_cast<unsigned char*>(response));
+    for (int i = 0; i < RESPONSE_LEN; ++i) {
+        if (response[i] == '\0') response[i]++;
+    }
+
+    rsComm_t proxy_comm = make_admin_comm("rods", "tempZone");
+    std::strncpy(proxy_comm.clientUser.userName, "bob", NAME_LEN - 1);
+    std::strncpy(proxy_comm.clientUser.rodsZone, "tempZone", NAME_LEN - 1);
+    proxy_comm.clientUser.authInfo.authFlag = LOCAL_USER_AUTH;
+
+    int user_priv = 0;
+    int client_priv = 0;
+    const char* chal_ptr = challenge;
+    const char* resp_ptr = response;
+    ASSERT_TRUE(call_op_comm(&proxy_comm,
+                             irods::DATABASE_OP_CHECK_AUTH,
+                             "native",
+                             chal_ptr,
+                             resp_ptr,
+                             "rods#tempZone",
+                             &user_priv,
+                             &client_priv)
+                    .ok());
+    EXPECT_EQ(user_priv, LOCAL_PRIV_USER_AUTH);
+    EXPECT_EQ(client_priv, LOCAL_USER_AUTH);
+
+    // 2. Non-admin MOD_USER / MAKE_TEMP_PW / MAKE_SESSION_TOKEN restrictions
+    rsComm_t bob_comm = make_user_comm("bob", "tempZone");
+
+    // Non-admin cannot promote self to rodsadmin or alter info/comment or modify another user
+    EXPECT_EQ(call_op_comm(&bob_comm, irods::DATABASE_OP_MOD_USER, "bob", "type", "rodsadmin").code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    EXPECT_EQ(call_op_comm(&bob_comm, irods::DATABASE_OP_MOD_USER, "bob", "info", "escalated").code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    EXPECT_EQ(call_op_comm(&bob_comm, irods::DATABASE_OP_MOD_USER, "carol", "password", "hijack").code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+
+    // Non-admin cannot generate temp password for rods
+    char temp_pw[MAX_PASSWORD_LEN]{};
+    EXPECT_EQ(call_op_comm(&bob_comm, irods::DATABASE_OP_MAKE_TEMP_PW, temp_pw, "rods").code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+
+    // Non-admin cannot create non-expiring session token ("expires": false or ttl_seconds: 0)
+    const std::string no_exp_json =
+        nlohmann::json{{"user_name", "bob"}, {"zone_name", "tempZone"}, {"expires", false}}.dump();
+    char* no_exp_tok = nullptr;
+    EXPECT_EQ(call_op_comm(&bob_comm,
+                           irods::DATABASE_OP_MAKE_SESSION_TOKEN,
+                           no_exp_json.c_str(),
+                           &no_exp_tok)
+                  .code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    EXPECT_EQ(no_exp_tok, nullptr);
+
+    // 3. CHECK_SESSION_TOKEN with iRODS 6 "session_token" JSON key & REMOVE_SESSION_TOKENS expired_only
+    const std::string bob_tok_req =
+        nlohmann::json{{"user_name", "bob"}, {"zone_name", "tempZone"}, {"ttl_seconds", 600}}.dump();
+    char* bob_tok_raw = nullptr;
+    ASSERT_TRUE(call_op_comm(&bob_comm,
+                             irods::DATABASE_OP_MAKE_SESSION_TOKEN,
+                             bob_tok_req.c_str(),
+                             &bob_tok_raw)
+                    .ok());
+    ASSERT_NE(bob_tok_raw, nullptr);
+    const std::string bob_tok(bob_tok_raw);
+    std::free(bob_tok_raw);
+
+    // Check using canonical iRODS 6 "session_token" key
+    const std::string chk_v6_json = nlohmann::json{{"user_name", "bob"},
+                                                   {"zone_name", "tempZone"},
+                                                   {"auth_scheme", "native"},
+                                                   {"session_token", bob_tok}}
+                                        .dump();
+    int valid = 0;
+    ASSERT_TRUE(call_op_comm(&bob_comm, irods::DATABASE_OP_CHECK_SESSION_TOKEN, chk_v6_json.c_str(), &valid).ok());
+    EXPECT_EQ(valid, 1);
+
+    // expired_only: true MUST keep unexpired token intact
+    const std::string rm_expired_json =
+        nlohmann::json{{"user_name", "bob"}, {"zone_name", "tempZone"}, {"expired_only", true}}.dump();
+    ASSERT_TRUE(call_op_comm(&bob_comm, irods::DATABASE_OP_REMOVE_SESSION_TOKENS, rm_expired_json.c_str()).ok());
+    valid = 0;
+    ASSERT_TRUE(call_op_comm(&bob_comm, irods::DATABASE_OP_CHECK_SESSION_TOKEN, chk_v6_json.c_str(), &valid).ok());
+    EXPECT_EQ(valid, 1);
+
+    // Non-admin cannot remove all users' tokens or another user's tokens
+    const std::string rm_all_json = nlohmann::json{{"expired_only", false}}.dump();
+    EXPECT_EQ(call_op_comm(&bob_comm, irods::DATABASE_OP_REMOVE_SESSION_TOKENS, rm_all_json.c_str()).code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    const std::string rm_carol_json =
+        nlohmann::json{{"user_name", "carol"}, {"zone_name", "tempZone"}}.dump();
+    EXPECT_EQ(call_op_comm(&bob_comm, irods::DATABASE_OP_REMOVE_SESSION_TOKENS, rm_carol_json.c_str()).code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+
+    // Admin removing all tokens clears bob's token
+    rsComm_t admin_comm = make_admin_comm("rods", "tempZone");
+    ASSERT_TRUE(call_op_comm(&admin_comm, irods::DATABASE_OP_REMOVE_SESSION_TOKENS, rm_all_json.c_str()).ok());
+    valid = 1;
+    ASSERT_TRUE(call_op_comm(&bob_comm, irods::DATABASE_OP_CHECK_SESSION_TOKEN, chk_v6_json.c_str(), &valid).ok());
+    EXPECT_EQ(valid, 0);
+}
+
 } // namespace

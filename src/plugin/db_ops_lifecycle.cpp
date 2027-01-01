@@ -2,6 +2,8 @@
 
 #include <charconv>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -43,6 +45,8 @@ irods::error db_maintenance_start_op(irods::plugin_property_map& props) {
         return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_maintenance_start_op");
     }
 }
 
@@ -53,21 +57,28 @@ irods::error db_maintenance_stop_op(irods::plugin_property_map& props) {
         if (!err.ok() || !state) {
             return SUCCESS();
         }
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->store) {
-            state->store->disconnect();
-            state->store.reset();
+        std::shared_ptr<CatalogStore> old_store;
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            old_store = std::move(state->store);
+            state->connected = false;
+            state->session_ticket.clear();
+            state->session_client_addr.clear();
+            state->session_client_user.clear();
+            state->session_client_zone.clear();
+            state->prev_chal_sig.clear();
         }
-        state->connected = false;
-        state->session_ticket.clear();
-        state->session_client_addr.clear();
-        state->session_client_user.clear();
-        state->session_client_zone.clear();
-        state->prev_chal_sig.clear();
+        if (old_store) {
+            old_store->disconnect();
+        }
         CatalogStore::reset_caches();
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_maintenance_stop_op");
     }
 }
 
@@ -85,10 +96,14 @@ irods::error db_debug_op(irods::plugin_context& /*ctx*/, const char* /*mode*/) {
 
 irods::error db_open_op(irods::plugin_context& ctx) {
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         return get_catalog_store(ctx, store);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_open_op");
     }
 }
 
@@ -99,39 +114,55 @@ irods::error db_close_op(irods::plugin_context& ctx) {
         if (!err.ok()) {
             return SUCCESS();
         }
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->store) {
-            state->store->disconnect();
+        std::shared_ptr<CatalogStore> cur_store;
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            cur_store = state->store;
+            state->connected = false;
         }
-        state->connected = false;
+        if (cur_store) {
+            cur_store->disconnect();
+        }
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_close_op");
     }
 }
 
 irods::error db_commit_op(irods::plugin_context& ctx) {
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_commit_op");
     }
 }
 
 irods::error db_rollback_op(irods::plugin_context& ctx) {
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         CatalogStore::reset_caches();
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_rollback_op");
     }
 }
 
@@ -140,14 +171,18 @@ irods::error db_get_local_zone_op(irods::plugin_context& ctx, std::string* out_z
         return ERROR(SYS_INVALID_INPUT_PARAM, "Null out_zone pointer");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         *out_zone = store->get_local_zone_name();
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_get_local_zone_op");
     }
 }
 
@@ -156,25 +191,37 @@ irods::error db_get_catalog_version_op(irods::plugin_context& ctx, int* out_vers
         return ERROR(SYS_INVALID_INPUT_PARAM, "Null out_version pointer");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->get_catalog_version(*out_version);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_get_catalog_version_op");
     }
 }
 
 irods::error db_initialize_catalog_op(irods::plugin_context& ctx) {
     try {
-        CatalogStore* store = nullptr;
+        if (!is_privileged_ctx(ctx)) {
+            return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
+                         "Catalog initialization requires rodsadmin");
+        }
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->initialize_catalog();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_initialize_catalog_op");
     }
 }
 
@@ -189,15 +236,23 @@ irods::error db_set_grid_configuration_value_op(irods::plugin_context& ctx,
     if (ns == nullptr || option_name == nullptr || option_value == nullptr) {
         return ERROR(CAT_INVALID_ARGUMENT, "Null grid configuration argument");
     }
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
+                     "Modifying grid configuration requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         const std::string key = safe_string(ns) + ":" + safe_string(option_name);
         return store->set_grid_configuration_value(key, safe_string(option_value));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_set_grid_configuration_value_op");
     }
 }
 
@@ -211,7 +266,7 @@ irods::error db_get_grid_configuration_value_op(irods::plugin_context& ctx,
         return ERROR(CAT_INVALID_ARGUMENT, "Null or empty grid configuration buffer");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
@@ -224,8 +279,12 @@ irods::error db_get_grid_configuration_value_op(irods::plugin_context& ctx,
         std::strncpy(option_value, val.c_str(), option_value_size - 1);
         option_value[option_value_size - 1] = '\0';
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_get_grid_configuration_value_op");
     }
 }
 
@@ -246,21 +305,31 @@ irods::error db_reg_server_load_op(irods::plugin_context& ctx,
     if (host_name == nullptr || *host_name == '\0') {
         return ERROR(CAT_INVALID_ARGUMENT, "Null or empty host_name");
     }
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Registering server load requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         const int load = static_cast<int>(parse_i64(cpu_used).value_or(0));
         return store->register_server_load(safe_string(host_name), load);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_reg_server_load_op");
     }
 }
 
 irods::error db_purge_server_load_op(irods::plugin_context& ctx, const char* seconds_ago) {
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Purging server load requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
@@ -268,8 +337,12 @@ irods::error db_purge_server_load_op(irods::plugin_context& ctx, const char* sec
         const std::string arg = safe_string(seconds_ago);
         const std::string host_filter = parse_i64(seconds_ago).has_value() ? std::string{} : arg;
         return store->purge_server_load(host_filter);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_purge_server_load_op");
     }
 }
 
@@ -279,15 +352,23 @@ irods::error db_reg_server_load_digest_op(irods::plugin_context& ctx,
     if (resc_name == nullptr || *resc_name == '\0') {
         return ERROR(CAT_INVALID_ARGUMENT, "Null or empty resc_name");
     }
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
+                     "Registering server load digest requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         const int load = static_cast<int>(parse_i64(load_factor).value_or(0));
         return store->register_server_load(safe_string(resc_name), load);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_reg_server_load_digest_op");
     }
 }
 
@@ -309,14 +390,21 @@ irods::error db_reg_token_op(irods::plugin_context& ctx,
     if (name_space == nullptr || *name_space == '\0' || name == nullptr || *name == '\0') {
         return ERROR(CAT_INVALID_ARGUMENT, "Token namespace and name are required");
     }
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Token registration requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->register_token(safe_string(name), safe_string(value), safe_string(name_space));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_reg_token_op");
     }
 }
 
@@ -326,14 +414,21 @@ irods::error db_del_token_op(irods::plugin_context& ctx,
     if (name_space == nullptr || *name_space == '\0' || name == nullptr || *name == '\0') {
         return ERROR(CAT_INVALID_ARGUMENT, "Token namespace and name are required");
     }
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Token deletion requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->delete_token(safe_string(name), safe_string(name_space));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_del_token_op");
     }
 }
 
@@ -349,22 +444,29 @@ irods::error db_set_quota_op(irods::plugin_context& ctx,
     if (type == nullptr || name == nullptr || limit == nullptr) {
         return ERROR(CAT_INVALID_ARGUMENT, "Null quota parameter");
     }
-    const std::string type_s = safe_string(type);
-    if (type_s != "user" && type_s != "group") {
-        return ERROR(CAT_INVALID_ARGUMENT, "Quota type must be 'user' or 'group'");
-    }
-    const auto parsed_limit = parse_i64(limit);
-    if (!parsed_limit) {
-        return ERROR(CAT_INVALID_ARGUMENT, "Invalid quota limit: " + safe_string(limit));
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Setting quota requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        const std::string type_s = safe_string(type);
+        if (type_s != "user" && type_s != "group") {
+            return ERROR(CAT_INVALID_ARGUMENT, "Quota type must be 'user' or 'group'");
+        }
+        const auto parsed_limit = parse_i64(limit);
+        if (!parsed_limit) {
+            return ERROR(CAT_INVALID_ARGUMENT, "Invalid quota limit: " + safe_string(limit));
+        }
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->set_quota(safe_string(name), safe_string(resc_name), *parsed_limit);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_set_quota_op");
     }
 }
 
@@ -377,7 +479,7 @@ irods::error db_check_quota_op(irods::plugin_context& ctx,
         return ERROR(CAT_INVALID_ARGUMENT, "Null check_quota parameter");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
@@ -390,21 +492,33 @@ irods::error db_check_quota_op(irods::plugin_context& ctx,
         *out_usage = static_cast<rodsLong_t>(usage);
         *out_status = (limit >= 0 && usage > limit) ? 1 : 0;
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_quota_op");
     }
 }
 
 irods::error db_calc_usage_and_quota_op(irods::plugin_context& ctx) {
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
+                     "Calculating usage and quota requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         // Usage is calculated dynamically in check_quota/calculate_usage.
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_calc_usage_and_quota_op");
     }
 }
 
@@ -415,19 +529,27 @@ irods::error db_set_logical_quota_op(irods::plugin_context& ctx,
     if (coll_name == nullptr || *coll_name == '\0') {
         return ERROR(CAT_INVALID_ARGUMENT, "Null or empty collection name for logical quota");
     }
-    const char* effective = (byte_limit != nullptr && *byte_limit != '\0') ? byte_limit : object_limit;
-    const auto parsed = parse_i64(effective);
-    if (!parsed) {
-        return ERROR(CAT_INVALID_ARGUMENT, "Invalid logical quota limit");
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Setting logical quota requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        const char* effective =
+            (byte_limit != nullptr && *byte_limit != '\0') ? byte_limit : object_limit;
+        const auto parsed = parse_i64(effective);
+        if (!parsed) {
+            return ERROR(CAT_INVALID_ARGUMENT, "Invalid logical quota limit");
+        }
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->set_logical_quota(safe_string(coll_name), *parsed);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_set_logical_quota_op");
     }
 }
 
@@ -438,7 +560,7 @@ irods::error db_check_logical_quota_op(irods::plugin_context& ctx,
         return ERROR(CAT_INVALID_ARGUMENT, "Null check_logical_quota parameter");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
@@ -449,15 +571,21 @@ irods::error db_check_logical_quota_op(irods::plugin_context& ctx,
             return err;
         }
         const int64_t over_bytes = (limit >= 0 && usage > limit) ? (usage - limit) : 0;
+        // irods::logical_quotas::quota_vector tuple layout:
+        // (coll_name, max_bytes, max_objects, over_bytes, over_objects, modify_time)
         out_quotas->emplace_back(safe_string(coll_name),
                                  limit,
-                                 usage,
+                                 int64_t{0},
                                  over_bytes,
                                  int64_t{0},
                                  normalize_timestamp("now"));
         return SUCCESS();
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_check_logical_quota_op");
     }
 }
 
@@ -466,15 +594,23 @@ irods::error db_calc_logical_usage_and_quota_op(irods::plugin_context& ctx,
     if (coll_name == nullptr || *coll_name == '\0') {
         return ERROR(CAT_INVALID_ARGUMENT, "Null or empty collection name");
     }
+    if (!is_privileged_ctx(ctx)) {
+        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
+                     "Calculating logical quota requires rodsadmin");
+    }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         int64_t usage = 0;
         return store->calculate_logical_usage(safe_string(coll_name), usage);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_calc_logical_usage_and_quota_op");
     }
 }
 
@@ -494,7 +630,7 @@ irods::error db_reg_zone_op(irods::plugin_context& ctx,
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Zone registration requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
@@ -504,8 +640,12 @@ irods::error db_reg_zone_op(irods::plugin_context& ctx,
         z.connection = safe_string(zone_conn_info);
         z.comment = safe_string(zone_comment);
         return store->register_zone(z);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_reg_zone_op");
     }
 }
 
@@ -521,38 +661,48 @@ irods::error db_mod_zone_op(irods::plugin_context& ctx,
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Zone modification requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
-        return store->modify_zone(safe_string(zone_name), safe_string(option), safe_string(option_value));
+        return store->modify_zone(
+            safe_string(zone_name), safe_string(option), safe_string(option_value));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_mod_zone_op");
     }
 }
 
 irods::error db_mod_zone_coll_acl_op(irods::plugin_context& ctx,
-                                     const char* dir,
+                                     const char* access_str,
                                      const char* user,
-                                     const char* access_str) {
-    if (dir == nullptr || user == nullptr || access_str == nullptr) {
+                                     const char* dir) {
+    if (access_str == nullptr || user == nullptr || dir == nullptr) {
         return ERROR(CAT_INVALID_ARGUMENT, "Null mod_zone_coll_acl argument");
     }
     if (!is_privileged_ctx(ctx)) {
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Zone collection ACL requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
-        return store->set_access(safe_string(user),
-                                 store->get_local_zone_name(),
-                                 safe_string(dir),
-                                 safe_string(access_str),
-                                 false);
+        std::string level = safe_string(access_str);
+        if (level.starts_with("admin:")) {
+            level.erase(0, 6);
+        }
+        return store->set_access(
+            safe_string(user), store->get_local_zone_name(), safe_string(dir), level, false);
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_mod_zone_coll_acl_op");
     }
 }
 
@@ -564,13 +714,17 @@ irods::error db_del_zone_op(irods::plugin_context& ctx, const char* zone_name) {
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Zone deletion requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->delete_zone(safe_string(zone_name));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_del_zone_op");
     }
 }
 
@@ -584,13 +738,17 @@ irods::error db_rename_local_zone_op(irods::plugin_context& ctx,
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Zone rename requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->rename_local_zone(safe_string(old_zone), safe_string(new_zone));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_rename_local_zone_op");
     }
 }
 
@@ -608,13 +766,17 @@ irods::error db_add_specific_query_op(irods::plugin_context& ctx,
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Adding specific query requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->register_specific_query(safe_string(alias), safe_string(sql));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_add_specific_query_op");
     }
 }
 
@@ -626,13 +788,17 @@ irods::error db_del_specific_query_op(irods::plugin_context& ctx, const char* sq
         return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Deleting specific query requires rodsadmin");
     }
     try {
-        CatalogStore* store = nullptr;
+        std::shared_ptr<CatalogStore> store;
         if (auto err = get_catalog_store(ctx, store); !err.ok()) {
             return err;
         }
         return store->delete_specific_query(safe_string(sql_or_alias));
+    } catch (const irods::exception& e) {
+        return ERROR(e.code(), e.what());
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());
+    } catch (...) {
+        return ERROR(SYS_LIBRARY_ERROR, "Unknown error in db_del_specific_query_op");
     }
 }
 

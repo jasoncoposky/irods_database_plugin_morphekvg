@@ -89,7 +89,43 @@ TEST_F(PluginFederationTest, ZoneCrudLocalZoneAndRemoteAdminIsolation) {
     EXPECT_EQ(zrows[1][0], "tempZone");
     EXPECT_EQ(zrows[1][1], "local");
 
-    // 5. Delete remote zone
+    // 5. MOD_ZONE_COLL_ACL argument order matches chlModZoneCollAcl: (access_str, user, dir)
+    ASSERT_TRUE(register_collection("/remoteZone", "rods", nullptr, &admin_comm).ok());
+    // Non-admin rejected
+    EXPECT_EQ(call_op_comm(&alice_comm,
+                           irods::DATABASE_OP_MOD_ZONE_COLL_ACL,
+                           "read",
+                           "public",
+                           "/remoteZone")
+                  .code(),
+              CAT_INSUFFICIENT_PRIVILEGE_LEVEL);
+    // Admin grants read to public on /remoteZone
+    ASSERT_TRUE(call_op_comm(&admin_comm,
+                             irods::DATABASE_OP_MOD_ZONE_COLL_ACL,
+                             "read",
+                             "public",
+                             "/remoteZone")
+                    .ok());
+
+    specificQueryInp_t sq{};
+    sq.sql = const_cast<char*>("ShowCollAcls");
+    sq.args[0] = const_cast<char*>("/remoteZone");
+    genQueryOut_t out{};
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_SPECIFIC_QUERY, &sq, &out).ok());
+    bool found_public_read = false;
+    for (int r = 0; r < out.rowCnt; ++r) {
+        const std::string uname(&out.sqlResult[0].value[r * out.sqlResult[0].len]);
+        const std::string access(&out.sqlResult[2].value[r * out.sqlResult[2].len]);
+        if (uname == "public" && (access == "read_object" || access == "read")) {
+            found_public_read = true;
+        }
+    }
+    for (int i = 0; i < out.attriCnt; ++i) {
+        std::free(out.sqlResult[i].value);
+    }
+    EXPECT_TRUE(found_public_read);
+
+    // 6. Delete remote zone
     ASSERT_TRUE(call_op_comm(&admin_comm, irods::DATABASE_OP_DEL_ZONE, "remoteZone").ok());
 }
 

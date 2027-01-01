@@ -964,19 +964,39 @@ irods::error CatalogStore::check_session_token(std::string_view user_name,
     return SUCCESS();
 }
 
-irods::error CatalogStore::remove_session_tokens(std::string_view user_name, std::string_view zone) {
-    const snowflake_id_t sid = resolve_user(user_name, zone);
-    if (sid == 0) {
-        return ERROR(CAT_INVALID_USER, "User not found: " + std::string(user_name));
+irods::error CatalogStore::remove_session_tokens(std::string_view user_name,
+                                                 std::string_view zone,
+                                                 bool expired_only) {
+    std::string prefix = "auth:sess:";
+    if (!user_name.empty()) {
+        const snowflake_id_t sid = resolve_user(user_name, zone);
+        if (sid == 0) {
+            return ERROR(CAT_INVALID_USER, "User not found: " + std::string(user_name));
+        }
+        prefix += format_hex64(sid) + ":";
     }
-    const auto entries = impl_->rpc_get_prefix_entries(
-        impl_->local_cluster(), "auth:sess:" + format_hex64(sid) + ":");
+    const auto entries = impl_->rpc_get_prefix_entries(impl_->local_cluster(), prefix);
     if (entries.empty()) {
         return SUCCESS();
     }
+    const int64_t now = detail::now_epoch_i64();
     morphekvg::MutationBatch batch;
-    for (const auto& [k, _] : entries) {
+    size_t deleted = 0;
+    for (const auto& [k, v] : entries) {
+        if (expired_only) {
+            auto buf = detail::make_validated_buffer(v);
+            if (buf) {
+                const int64_t exp = buf->view().try_get_i64(0, "exp"_hk).value_or(0);
+                if (exp <= 0 || now <= exp) {
+                    continue;
+                }
+            }
+        }
         batch.del_raw(k);
+        ++deleted;
+    }
+    if (deleted == 0) {
+        return SUCCESS();
     }
     if (!impl_->commit_batch(batch)) {
         return ERROR(SYS_LIBRARY_ERROR, "Failed to remove session tokens");

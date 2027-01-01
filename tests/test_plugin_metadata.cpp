@@ -49,6 +49,20 @@ TEST_F(PluginMetadataTest, AddSetModCopyDelAndUnusedAvus) {
                         no_cond)
                     .ok());
 
+    // Malformed AVU modifier rejected with CAT_INVALID_ARGUMENT
+    EXPECT_EQ(call_op(irods::DATABASE_OP_MOD_AVU_METADATA,
+                      "-d",
+                      "/tempZone/home/rods/meta_dir/src.dat",
+                      "mass",
+                      "42.5",
+                      "kg",
+                      "x:invalid_prefix",
+                      "",
+                      "",
+                      no_cond)
+                  .code(),
+              CAT_INVALID_ARGUMENT);
+
     // Mod AVU (modify value & units)
     ASSERT_TRUE(call_op(irods::DATABASE_OP_MOD_AVU_METADATA,
                         "-d",

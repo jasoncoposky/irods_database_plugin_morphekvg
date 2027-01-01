@@ -22,6 +22,8 @@
 #include <dendron/ast.hpp>
 #include <morphe/morphe.hpp>
 
+#include <sys/types.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -38,11 +40,13 @@ inline constexpr const char* kPluginStateProp = "irods_morphekvg_plugin_state";
 /// Per-plugin-instance runtime state stored in `plugin_property_map`.
 struct PluginState {
     std::mutex mu;
-    std::unique_ptr<irods::morphekvg_catalog::CatalogStore> store;
+    std::shared_ptr<irods::morphekvg_catalog::CatalogStore> store;
     irods::morphekvg_catalog::CatalogConfig config;
     std::string instance_name;
     std::string context_string;
     bool connected = false;
+    pid_t last_pid = 0;
+    uint64_t seen_fork_gen = 0;
 
     // Session-scoped ticket and auth challenge state
     std::string session_ticket;
@@ -53,10 +57,9 @@ struct PluginState {
 };
 
 // ----------------------------------------------------------------------------
-// Fork-Safety Registry & Config Loading (implemented in db_plugin.cpp)
+// Fork-Safety & Config Loading (implemented in db_plugin.cpp)
 // ----------------------------------------------------------------------------
-void register_active_state(PluginState* state);
-void unregister_active_state(PluginState* state);
+void ensure_atfork_registered();
 
 [[nodiscard]] irods::morphekvg_catalog::CatalogConfig load_catalog_config(
     const std::string& context_str);
@@ -65,10 +68,12 @@ irods::error get_plugin_state(irods::plugin_context& ctx,
                               std::shared_ptr<PluginState>& out_state);
 
 irods::error get_catalog_store(irods::plugin_context& ctx,
-                               irods::morphekvg_catalog::CatalogStore*& out_store,
+                               std::shared_ptr<irods::morphekvg_catalog::CatalogStore>& out_store,
                                std::shared_ptr<PluginState>* out_state = nullptr);
 
-irods::error ensure_connected(PluginState& state);
+irods::error ensure_connected(
+    PluginState& state,
+    std::shared_ptr<irods::morphekvg_catalog::CatalogStore>* out_store = nullptr);
 
 // ----------------------------------------------------------------------------
 // Shared Utilities (implemented in db_plugin.cpp)
@@ -181,9 +186,9 @@ irods::error db_mod_zone_op(irods::plugin_context& ctx,
                             const char* option,
                             const char* option_value);
 irods::error db_mod_zone_coll_acl_op(irods::plugin_context& ctx,
-                                     const char* dir,
+                                     const char* access_str,
                                      const char* user,
-                                     const char* access_str);
+                                     const char* dir);
 irods::error db_del_zone_op(irods::plugin_context& ctx, const char* zone_name);
 irods::error db_rename_local_zone_op(irods::plugin_context& ctx,
                                      const char* old_zone,

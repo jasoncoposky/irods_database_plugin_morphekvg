@@ -87,8 +87,25 @@ TEST_F(PluginMiscTest, QuotasAndLogicalQuotas) {
                     .ok());
     ASSERT_EQ(lq.size(), 1u);
     EXPECT_EQ(std::get<0>(lq[0]), "/tempZone/home/rods/qcoll");
-    EXPECT_EQ(std::get<1>(lq[0]), 10000);
-    EXPECT_EQ(std::get<2>(lq[0]), 5000);
+    EXPECT_EQ(std::get<1>(lq[0]), 10000); // max_bytes
+    EXPECT_EQ(std::get<2>(lq[0]), 0);     // max_objects
+    EXPECT_EQ(std::get<3>(lq[0]), 0);     // over_bytes
+
+    // Lower byte limit below current usage (5000) and verify over_bytes == 1000
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_SET_LOGICAL_QUOTA,
+                        "/tempZone/home/rods/qcoll",
+                        "4000",
+                        "")
+                    .ok());
+    lq.clear();
+    ASSERT_TRUE(call_op(irods::DATABASE_OP_CHECK_LOGICAL_QUOTA,
+                        "/tempZone/home/rods/qcoll",
+                        &lq)
+                    .ok());
+    ASSERT_EQ(lq.size(), 1u);
+    EXPECT_EQ(std::get<1>(lq[0]), 4000);
+    EXPECT_EQ(std::get<2>(lq[0]), 0);
+    EXPECT_EQ(std::get<3>(lq[0]), 1000);
 }
 
 TEST_F(PluginMiscTest, TicketsAndWriteByteCount) {
