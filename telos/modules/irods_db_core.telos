@@ -1,5 +1,7 @@
 (module "irods_db_core"
   (ir_version 7)
+  (tier proven_kernel)
+  (protocol "CatalogConcurrency.tla")
 
   ; Ticket uses limit & overflow guard.
   ; Returns uses_count + 1 iff uses_count >= 0 && uses_limit >= 0
