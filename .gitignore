@@ -3,5 +3,6 @@ build-*/
 *.deb
 compile_commands.json
 .cache/
+.telos_ws/
 *.swp
 *~

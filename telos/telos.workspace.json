@@ -1,0 +1,17 @@
+{
+  "build": {
+    "artifact_kind": "lib",
+    "cpu": "generic",
+    "lto": true,
+    "opt_level": "O3"
+  },
+  "default_format": "sexpr",
+  "modules": [
+    {
+      "name": "irods_db_core",
+      "path": "modules/irods_db_core.telos"
+    }
+  ],
+  "schema_version": 1,
+  "workspace_name": "irods_db_telos"
+}

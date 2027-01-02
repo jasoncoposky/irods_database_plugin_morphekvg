@@ -1,0 +1,285 @@
+(module "irods_db_core"
+  (ir_version 7)
+
+  ; Ticket uses limit & overflow guard.
+  ; Returns uses_count + 1 iff uses_count >= 0 && uses_limit >= 0
+  ; && (uses_limit == 0 || uses_count < uses_limit) && uses_count < INT64_MAX;
+  ; otherwise returns -1.
+  (fn "fn:irods_db_ticket_check_uses"
+    (name "irods_db_ticket_check_uses")
+    (export_c true)
+    (vis public)
+    (params (uses_count i64) (uses_limit i64))
+    (ret i64)
+    (effects pure)
+    (ensures
+      (and
+        (and (gte (var result) (i64 -1)) (lte (var result) (i64 9223372036854775807)))
+        (and
+          (or
+            (not
+              (and (gte (var uses_count) (i64 0))
+                   (and (gte (var uses_limit) (i64 0))
+                        (and (or (eq (var uses_limit) (i64 0))
+                                 (lt (var uses_count) (var uses_limit)))
+                             (lt (var uses_count) (i64 9223372036854775807))))))
+            (eq (var result) (add (var uses_count) (i64 1))))
+          (or
+            (and (gte (var uses_count) (i64 0))
+                 (and (gte (var uses_limit) (i64 0))
+                      (and (or (eq (var uses_limit) (i64 0))
+                               (lt (var uses_count) (var uses_limit)))
+                           (lt (var uses_count) (i64 9223372036854775807)))))
+            (eq (var result) (i64 -1))))))
+    (body
+      (if (or (lt (var uses_count) (i64 0)) (lt (var uses_limit) (i64 0)))
+        (then (ret (i64 -1))))
+      (if (and (gt (var uses_limit) (i64 0)) (gte (var uses_count) (var uses_limit)))
+        (then (ret (i64 -1))))
+      (if (gte (var uses_count) (i64 9223372036854775807))
+        (then (ret (i64 -1))))
+      (ret (add (var uses_count) (i64 1)))))
+
+  ; Ticket write-file limit & overflow guard.
+  ; Returns wfc + 1 iff wfc >= 0 && wfl >= 0
+  ; && (wfl == 0 || wfc < wfl) && wfc < INT64_MAX;
+  ; otherwise returns -1.
+  (fn "fn:irods_db_ticket_check_write_files"
+    (name "irods_db_ticket_check_write_files")
+    (export_c true)
+    (vis public)
+    (params (wfc i64) (wfl i64))
+    (ret i64)
+    (effects pure)
+    (ensures
+      (and
+        (and (gte (var result) (i64 -1)) (lte (var result) (i64 9223372036854775807)))
+        (and
+          (or
+            (not
+              (and (gte (var wfc) (i64 0))
+                   (and (gte (var wfl) (i64 0))
+                        (and (or (eq (var wfl) (i64 0))
+                                 (lt (var wfc) (var wfl)))
+                             (lt (var wfc) (i64 9223372036854775807))))))
+            (eq (var result) (add (var wfc) (i64 1))))
+          (or
+            (and (gte (var wfc) (i64 0))
+                 (and (gte (var wfl) (i64 0))
+                      (and (or (eq (var wfl) (i64 0))
+                               (lt (var wfc) (var wfl)))
+                           (lt (var wfc) (i64 9223372036854775807)))))
+            (eq (var result) (i64 -1))))))
+    (body
+      (if (or (lt (var wfc) (i64 0)) (lt (var wfl) (i64 0)))
+        (then (ret (i64 -1))))
+      (if (and (gt (var wfl) (i64 0)) (gte (var wfc) (var wfl)))
+        (then (ret (i64 -1))))
+      (if (gte (var wfc) (i64 9223372036854775807))
+        (then (ret (i64 -1))))
+      (ret (add (var wfc) (i64 1)))))
+
+  ; Ticket write-bytes limit & overflow guard.
+  ; Returns wbc + bytes iff wbc >= 0 && bytes >= 0 && wbl >= 0
+  ; && bytes <= INT64_MAX - wbc && (wbl == 0 || wbc + bytes <= wbl);
+  ; otherwise returns -1.
+  (fn "fn:irods_db_ticket_check_write_bytes"
+    (name "irods_db_ticket_check_write_bytes")
+    (export_c true)
+    (vis public)
+    (params (wbc i64) (bytes i64) (wbl i64))
+    (ret i64)
+    (effects pure)
+    (ensures
+      (and
+        (and (gte (var result) (i64 -1)) (lte (var result) (i64 9223372036854775807)))
+        (and
+          (or
+            (not
+              (and (gte (var wbc) (i64 0))
+                   (and (gte (var bytes) (i64 0))
+                        (and (gte (var wbl) (i64 0))
+                             (and (lte (var bytes) (sub (i64 9223372036854775807) (var wbc)))
+                                  (or (eq (var wbl) (i64 0))
+                                      (lte (add (var wbc) (var bytes)) (var wbl))))))))
+            (eq (var result) (add (var wbc) (var bytes))))
+          (or
+            (and (gte (var wbc) (i64 0))
+                 (and (gte (var bytes) (i64 0))
+                      (and (gte (var wbl) (i64 0))
+                           (and (lte (var bytes) (sub (i64 9223372036854775807) (var wbc)))
+                                (or (eq (var wbl) (i64 0))
+                                    (lte (add (var wbc) (var bytes)) (var wbl)))))))
+            (eq (var result) (i64 -1))))))
+    (body
+      (if (or (lt (var wbc) (i64 0))
+              (or (lt (var bytes) (i64 0)) (lt (var wbl) (i64 0))))
+        (then (ret (i64 -1))))
+      (let room i64 (sub (i64 9223372036854775807) (var wbc)))
+      (if (gt (var bytes) (var room))
+        (then (ret (i64 -1))))
+      (let next_wbc i64 (add (var wbc) (var bytes)))
+      (if (and (gt (var wbl) (i64 0)) (gt (var next_wbc) (var wbl)))
+        (then (ret (i64 -1))))
+      (ret (var next_wbc))))
+
+  ; GenQuery2 LIMIT / OFFSET non-negativity guard.
+  ; Returns 1 iff val >= 0, else 0.
+  (fn "fn:irods_db_validate_limit_offset"
+    (name "irods_db_validate_limit_offset")
+    (export_c true)
+    (vis public)
+    (params (val i64))
+    (ret i32)
+    (effects pure)
+    (ensures
+      (and
+        (or (eq (var result) (i32 0)) (eq (var result) (i32 1)))
+        (and
+          (or (lt (var val) (i64 0)) (eq (var result) (i32 1)))
+          (or (gte (var val) (i64 0)) (eq (var result) (i32 0))))))
+    (body
+      (if (gte (var val) (i64 0))
+        (then (ret (i32 1)))
+        (else (ret (i32 0))))))
+
+  ; Canonical iRODS ACL access-rank normalizer.
+  ; Returns 0 if raw_rank <= 0 || raw_rank > 1200, else exact clamped rank as i32.
+  (fn "fn:irods_db_normalize_access_rank"
+    (name "irods_db_normalize_access_rank")
+    (export_c true)
+    (vis public)
+    (params (raw_rank i64))
+    (ret i32)
+    (effects pure)
+    (ensures
+      (and
+        (and (gte (var result) (i32 0)) (lte (var result) (i32 1200)))
+        (and
+          (or (and (gt (var raw_rank) (i64 0)) (lte (var raw_rank) (i64 1200)))
+              (eq (var result) (i32 0)))
+          (or (or (lte (var raw_rank) (i64 0)) (gt (var raw_rank) (i64 1200)))
+              (eq (var result) (cast i32 (var raw_rank)))))))
+    (body
+      (if (or (lte (var raw_rank) (i64 0)) (gt (var raw_rank) (i64 1200)))
+        (then (ret (i32 0))))
+      (ret (cast i32 (var raw_rank)))))
+
+  ; Comprehensive boundary, negative, unlimited, and overflow tests.
+  (fn "fn:test_db_core_all"
+    (name "test_db_core_all")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i32)
+    (effects pure)
+    (body
+      ; ticket_check_uses: normal, boundary, unlimited, negative, INT64_MAX overflow
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 0) (i64 2)) (i64 1)) (then (ret (i32 1))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 1) (i64 2)) (i64 2)) (then (ret (i32 2))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 2) (i64 2)) (i64 -1)) (then (ret (i32 3))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 5) (i64 2)) (i64 -1)) (then (ret (i32 4))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 100) (i64 0)) (i64 101)) (then (ret (i32 5))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 -1) (i64 0)) (i64 -1)) (then (ret (i32 6))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 0) (i64 -1)) (i64 -1)) (then (ret (i32 7))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 9223372036854775807) (i64 0)) (i64 -1)) (then (ret (i32 8))))
+      (if (neq (call "fn:irods_db_ticket_check_uses" (i64 9223372036854775806) (i64 0)) (i64 9223372036854775807)) (then (ret (i32 9))))
+
+      ; ticket_check_write_files: normal, boundary, unlimited, negative, INT64_MAX overflow
+      (if (neq (call "fn:irods_db_ticket_check_write_files" (i64 0) (i64 10)) (i64 1)) (then (ret (i32 10))))
+      (if (neq (call "fn:irods_db_ticket_check_write_files" (i64 10) (i64 10)) (i64 -1)) (then (ret (i32 11))))
+      (if (neq (call "fn:irods_db_ticket_check_write_files" (i64 42) (i64 0)) (i64 43)) (then (ret (i32 12))))
+      (if (neq (call "fn:irods_db_ticket_check_write_files" (i64 -1) (i64 10)) (i64 -1)) (then (ret (i32 13))))
+      (if (neq (call "fn:irods_db_ticket_check_write_files" (i64 0) (i64 -5)) (i64 -1)) (then (ret (i32 14))))
+      (if (neq (call "fn:irods_db_ticket_check_write_files" (i64 9223372036854775807) (i64 0)) (i64 -1)) (then (ret (i32 15))))
+
+      ; ticket_check_write_bytes: normal, exact boundary, overrun, unlimited, negative, INT64_MAX overflow
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 0) (i64 200) (i64 1000)) (i64 200)) (then (ret (i32 16))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 800) (i64 200) (i64 1000)) (i64 1000)) (then (ret (i32 17))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 800) (i64 201) (i64 1000)) (i64 -1)) (then (ret (i32 18))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 500) (i64 0) (i64 500)) (i64 500)) (then (ret (i32 19))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 500) (i64 1000) (i64 0)) (i64 1500)) (then (ret (i32 20))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 -1) (i64 10) (i64 100)) (i64 -1)) (then (ret (i32 21))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 10) (i64 -1) (i64 100)) (i64 -1)) (then (ret (i32 22))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 10) (i64 10) (i64 -1)) (i64 -1)) (then (ret (i32 23))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 9223372036854775807) (i64 1) (i64 0)) (i64 -1)) (then (ret (i32 24))))
+      (if (neq (call "fn:irods_db_ticket_check_write_bytes" (i64 9223372036854775800) (i64 7) (i64 0)) (i64 9223372036854775807)) (then (ret (i32 25))))
+
+      ; validate_limit_offset
+      (if (neq (call "fn:irods_db_validate_limit_offset" (i64 -1)) (i32 0)) (then (ret (i32 26))))
+      (if (neq (call "fn:irods_db_validate_limit_offset" (i64 0)) (i32 1)) (then (ret (i32 27))))
+      (if (neq (call "fn:irods_db_validate_limit_offset" (i64 9223372036854775807)) (i32 1)) (then (ret (i32 28))))
+
+      ; normalize_access_rank
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 -10)) (i32 0)) (then (ret (i32 29))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 0)) (i32 0)) (then (ret (i32 30))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 1010)) (i32 1010)) (then (ret (i32 31))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 1050)) (i32 1050)) (then (ret (i32 32))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 1080)) (i32 1080)) (then (ret (i32 33))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 1120)) (i32 1120)) (then (ret (i32 34))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 1200)) (i32 1200)) (then (ret (i32 35))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 1201)) (i32 0)) (then (ret (i32 36))))
+      (if (neq (call "fn:irods_db_normalize_access_rank" (i64 9223372036854775807)) (i32 0)) (then (ret (i32 37))))
+      (ret (i32 0))))
+
+  ; Dedicated ticket overuse replay test:
+  ; Simulates ticket creation with uses_limit=2, write_file_limit=2, write_byte_limit=1000,
+  ; verifies exact limit admission and rejection on overuse across all 3 counters.
+  (fn "fn:test_db_ticket_overuse_replay"
+    (name "test_db_ticket_overuse_replay")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i32)
+    (effects pure)
+    (body
+      (let uc i64 (i64 0))
+      (let ul i64 (i64 2))
+      (let wfc i64 (i64 0))
+      (let wfl i64 (i64 2))
+      (let wbc i64 (i64 0))
+      (let wbl i64 (i64 1000))
+
+      ; Use 1 & Use 2 succeed
+      (let u1 i64 (call "fn:irods_db_ticket_check_uses" (var uc) (var ul)))
+      (if (neq (var u1) (i64 1)) (then (ret (i32 1))))
+      (set uc (var u1))
+      (let u2 i64 (call "fn:irods_db_ticket_check_uses" (var uc) (var ul)))
+      (if (neq (var u2) (i64 2)) (then (ret (i32 2))))
+      (set uc (var u2))
+      ; Use 3 MUST be denied (-1) and counter stays <= ul
+      (let u3 i64 (call "fn:irods_db_ticket_check_uses" (var uc) (var ul)))
+      (if (neq (var u3) (i64 -1)) (then (ret (i32 3))))
+      (if (gt (var uc) (var ul)) (then (ret (i32 4))))
+
+      ; Write files 1 & 2 succeed; 3rd MUST be denied
+      (let f1 i64 (call "fn:irods_db_ticket_check_write_files" (var wfc) (var wfl)))
+      (if (neq (var f1) (i64 1)) (then (ret (i32 5))))
+      (set wfc (var f1))
+      (let f2 i64 (call "fn:irods_db_ticket_check_write_files" (var wfc) (var wfl)))
+      (if (neq (var f2) (i64 2)) (then (ret (i32 6))))
+      (set wfc (var f2))
+      (let f3 i64 (call "fn:irods_db_ticket_check_write_files" (var wfc) (var wfl)))
+      (if (neq (var f3) (i64 -1)) (then (ret (i32 7))))
+
+      ; Write bytes 600 + 400 succeed; +1 MUST be denied
+      (let b1 i64 (call "fn:irods_db_ticket_check_write_bytes" (var wbc) (i64 600) (var wbl)))
+      (if (neq (var b1) (i64 600)) (then (ret (i32 8))))
+      (set wbc (var b1))
+      (let b2 i64 (call "fn:irods_db_ticket_check_write_bytes" (var wbc) (i64 400) (var wbl)))
+      (if (neq (var b2) (i64 1000)) (then (ret (i32 9))))
+      (set wbc (var b2))
+      (let b3 i64 (call "fn:irods_db_ticket_check_write_bytes" (var wbc) (i64 1) (var wbl)))
+      (if (neq (var b3) (i64 -1)) (then (ret (i32 10))))
+      (ret (i32 0))))
+
+  (test "test:db_core_bounds_and_overflow"
+    (target "fn:test_db_core_all")
+    (args)
+    (expect (i32 0)))
+
+  (test "test:db_ticket_overuse_replay"
+    (target "fn:test_db_ticket_overuse_replay")
+    (args)
+    (expect (i32 0)))
+)

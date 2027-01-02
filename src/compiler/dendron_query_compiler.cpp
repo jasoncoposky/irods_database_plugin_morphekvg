@@ -1,5 +1,6 @@
 #include "irods/morphekvg/dendron_query_compiler.hpp"
 #include "irods/morphekvg/catalog_models.hpp"
+#include "irods/morphekvg/telos_kernels.hpp"
 
 #include "morphekvg/dendron_query.hpp"
 #include "morphekvg/rpc_protocol.hpp"
@@ -231,18 +232,6 @@ std::optional<uint64_t> try_parse_u64(std::string_view sv) noexcept {
         return std::nullopt;
     }
     uint64_t val = 0;
-    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 10);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
-        return std::nullopt;
-    }
-    return val;
-}
-
-std::optional<size_t> try_parse_size(std::string_view sv) noexcept {
-    if (sv.empty() || sv.front() < '0' || sv.front() > '9') {
-        return std::nullopt;
-    }
-    size_t val = 0;
     const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 10);
     if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
         return std::nullopt;
@@ -2448,20 +2437,19 @@ CompiledQuery DendronQueryCompiler::compile_select(
         const dendron::NodeView rg(&mod, slots[4]);
         const std::string_view lim_sv = get_str_attr(rg, "limit");
         const std::string_view ofs_sv = get_str_attr(rg, "offset");
-        constexpr size_t kMaxI64AsSize = static_cast<size_t>(std::numeric_limits<int64_t>::max());
         if (!lim_sv.empty()) {
-            auto lim = try_parse_size(lim_sv);
-            if (!lim.has_value() || *lim > kMaxI64AsSize) {
+            auto lim = try_parse_i64(lim_sv);
+            if (!lim.has_value() || kernels::validate_limit_offset(*lim) != 1) {
                 throw std::invalid_argument("Invalid LIMIT value: " + std::string(lim_sv));
             }
-            compiled.limit = *lim;
+            compiled.limit = static_cast<size_t>(*lim);
         }
         if (!ofs_sv.empty()) {
-            auto ofs = try_parse_size(ofs_sv);
-            if (!ofs.has_value() || *ofs > kMaxI64AsSize) {
+            auto ofs = try_parse_i64(ofs_sv);
+            if (!ofs.has_value() || kernels::validate_limit_offset(*ofs) != 1) {
                 throw std::invalid_argument("Invalid OFFSET value: " + std::string(ofs_sv));
             }
-            compiled.offset = *ofs;
+            compiled.offset = static_cast<size_t>(*ofs);
         }
     }
 

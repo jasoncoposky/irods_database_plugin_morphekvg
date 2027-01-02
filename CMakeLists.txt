@@ -18,6 +18,7 @@ set(MORPHEKVG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekvg" CACHE PATH 
 set(MORPHEKV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekv" CACHE PATH "Path to project_morphekv repository")
 set(MORPHE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphe" CACHE PATH "Path to project_morphe repository")
 set(DENDRON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron" CACHE PATH "Path to project_dendron repository")
+set(IRODS_DB_USE_TELOS "AUTO" CACHE STRING "Enable Z3-verified irods_db_telos core (AUTO, ON, OFF)")
 
 # Ensure tests and tools resolve local iRODS shared libraries under ctest without manual LD_LIBRARY_PATH
 list(APPEND CMAKE_BUILD_RPATH "${IRODS_BUILD_DIR}/lib" "${IRODS_BUILD_DIR}/server")
@@ -156,6 +157,59 @@ target_link_libraries(irods_morphekvg_core PUBLIC
     fmt::fmt
 )
 
+if(TARGET dendron_modelcheck)
+    target_link_libraries(irods_morphekvg_core PUBLIC dendron_modelcheck)
+endif()
+
+# Optional Z3-verified Telos AST workspace (`telos/modules/irods_db_core.telos`)
+set(_irods_db_telos_root "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos")
+if(DEFINED TELOS_ROOT AND NOT "${TELOS_ROOT}" STREQUAL "")
+    set(_irods_db_telos_root "${TELOS_ROOT}")
+elseif(DEFINED ENV{TELOS_ROOT} AND NOT "$ENV{TELOS_ROOT}" STREQUAL "")
+    set(_irods_db_telos_root "$ENV{TELOS_ROOT}")
+endif()
+
+set(_irods_db_telos_bin "")
+if(DEFINED TELOS_BIN AND NOT "${TELOS_BIN}" STREQUAL "" AND EXISTS "${TELOS_BIN}" AND NOT IS_DIRECTORY "${TELOS_BIN}")
+    get_filename_component(_irods_db_telos_bin "${TELOS_BIN}" ABSOLUTE)
+elseif(EXISTS "${_irods_db_telos_root}/build/telos" AND NOT IS_DIRECTORY "${_irods_db_telos_root}/build/telos")
+    get_filename_component(_irods_db_telos_bin "${_irods_db_telos_root}/build/telos" ABSOLUTE)
+else()
+    find_program(_irods_db_telos_prog NAMES telos)
+    if(_irods_db_telos_prog)
+        set(_irods_db_telos_bin "${_irods_db_telos_prog}")
+    endif()
+    unset(_irods_db_telos_prog CACHE)
+endif()
+
+set(_irods_db_enable_telos OFF)
+if(IRODS_DB_USE_TELOS STREQUAL "ON" OR IRODS_DB_USE_TELOS STREQUAL "TRUE" OR IRODS_DB_USE_TELOS STREQUAL "1")
+    set(_irods_db_enable_telos ON)
+elseif(IRODS_DB_USE_TELOS STREQUAL "AUTO")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/telos/telos.workspace.json" AND
+       EXISTS "${_irods_db_telos_root}/cmake/TelosMacros.cmake" AND
+       NOT "${_irods_db_telos_bin}" STREQUAL "")
+        set(_irods_db_enable_telos ON)
+    endif()
+endif()
+
+if(_irods_db_enable_telos)
+    include("${_irods_db_telos_root}/cmake/TelosMacros.cmake")
+    telos_add_library(irods_db_telos
+        WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+        OPT O3
+        LTO
+    )
+    target_link_libraries(irods_morphekvg_core PUBLIC irods_db_telos)
+    target_compile_definitions(irods_morphekvg_core PUBLIC IRODS_DB_USE_TELOS=1)
+    message(STATUS "irods_database_plugin_morphekvg: Z3-verified irods_db_telos ENABLED (${_irods_db_telos_root})")
+else()
+    if(EXISTS "${_irods_db_telos_root}/cmake/TelosModelcheck.cmake")
+        include("${_irods_db_telos_root}/cmake/TelosModelcheck.cmake")
+    endif()
+    message(STATUS "irods_database_plugin_morphekvg: irods_db_telos DISABLED (using C++ reference fallback)")
+endif()
+
 if(MORPHEKVG_PLUGIN_ENABLE_Z3)
     if(TARGET dendron_smt_z3)
         target_link_libraries(irods_morphekvg_core PUBLIC dendron_smt_z3)
@@ -231,6 +285,26 @@ install(CODE "
 ")
 
 install(TARGETS morphekvg_server
+    RUNTIME DESTINATION bin
+)
+
+# ============================================================================
+# Standalone Offline Verification CLI (`irods-morphekvg-verify`)
+# ============================================================================
+add_executable(irods-morphekvg-verify
+    src/cli/verify_main.cpp
+)
+target_link_libraries(irods-morphekvg-verify PRIVATE
+    irods_morphekvg_core
+    morphekvg::engine
+    irods_common
+    irods_server
+    Threads::Threads
+)
+if(NOT MSVC)
+    target_compile_options(irods-morphekvg-verify PRIVATE -Wall -Wextra)
+endif()
+install(TARGETS irods-morphekvg-verify
     RUNTIME DESTINATION bin
 )
 
@@ -336,6 +410,82 @@ add_morphekvg_plugin_test(test_repro_imkdir tests/test_repro_imkdir.cpp)
 add_morphekvg_plugin_test(test_repro_icp tests/test_repro_icp.cpp)
 add_morphekvg_plugin_test(test_e2e_lite3_zero_copy_benchmark tests/test_e2e_lite3_zero_copy_benchmark.cpp)
 add_morphekvg_plugin_test(test_real_morphekvg_integration tests/test_real_morphekvg_integration.cpp)
+
+# ============================================================================
+# Formal Verification, Specular Model Checking, CLI & Operational Parity CTests
+# ============================================================================
+
+# 1. Compiled Telos AST workspace verification (exit-77 honest Not-Run if telos missing)
+if(NOT "${_irods_db_telos_bin}" STREQUAL "" AND EXISTS "${_irods_db_telos_bin}")
+    add_test(NAME test_db_telos_verify
+        COMMAND "${CMAKE_COMMAND}"
+                "-DTELOS=${_irods_db_telos_bin}"
+                "-DWS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/telos"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckDbTelos.cmake"
+    )
+else()
+    set(_irods_db_telos_skip "SKIP: telos binary not found (set TELOS_ROOT or TELOS_BIN)")
+    add_test(NAME test_db_telos_verify
+        COMMAND sh -c "\"$0\" -E echo \"$1\"; exit 77"
+                "${CMAKE_COMMAND}" "${_irods_db_telos_skip}"
+    )
+endif()
+set_tests_properties(test_db_telos_verify PROPERTIES SKIP_RETURN_CODE 77 LABELS "telos;verification")
+
+# 2. Differential parity test for all 5 compiled Telos C-ABI kernels vs C++ reference
+add_morphekvg_test(test_db_telos_differential tests/test_db_telos_differential.cpp)
+
+# 3. Specular Dual-Loop Model Checking (Loop B + Buggy Replay + Loop A + Live 4-Thread Linearizability)
+if(TARGET dendron_modelcheck)
+    add_morphekvg_test(test_catalog_specular tests/test_catalog_specular.cpp)
+    get_filename_component(_morphekvg_dendron_abs "${DENDRON_DIR}" ABSOLUTE)
+    set(_morphekvg_tla2tools_jar "${_morphekvg_dendron_abs}/tools/specular/cache/tla2tools.jar")
+    if(DEFINED TLA2TOOLS_JAR AND NOT "${TLA2TOOLS_JAR}" STREQUAL "")
+        set(_morphekvg_tla2tools_jar "${TLA2TOOLS_JAR}")
+    elseif(DEFINED ENV{TLA2TOOLS_JAR} AND NOT "$ENV{TLA2TOOLS_JAR}" STREQUAL "")
+        set(_morphekvg_tla2tools_jar "$ENV{TLA2TOOLS_JAR}")
+    endif()
+    target_compile_definitions(test_catalog_specular PRIVATE
+        MORPHEKVG_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        MORPHEKVG_SPECULAR_RUNNER="${_morphekvg_dendron_abs}/tools/specular/specular_run.py"
+        MORPHEKVG_TLA2TOOLS_JAR="${_morphekvg_tla2tools_jar}"
+        MORPHEKVG_TELOS_BIN="${_irods_db_telos_bin}"
+    )
+endif()
+
+if(COMMAND telos_add_modelcheck_test AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrency.tla" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrency.cfg")
+    telos_add_modelcheck_test(
+        NAME modelcheck_catalog_concurrency
+        SPEC "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrency.tla"
+        CFG "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrency.cfg"
+        TRACE_SPEC "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrencyTrace.tla"
+        TRACE_CFG "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrencyTrace.cfg"
+        EXPECTED_ACTIONS "CreateTicket,UseTicket,RecordWriteFile,RecordWriteBytes,CommitBatch,AtomicIncrSeq,DeleteTicket"
+        DENDRON_ROOT "${DENDRON_DIR}"
+        TIMEOUT 120
+    )
+endif()
+
+# 4. Standalone CLI verification suite
+add_morphekvg_test(test_cli_verify tests/test_cli_verify.cpp)
+target_compile_definitions(test_cli_verify PRIVATE
+    MORPHEKVG_VERIFY_CLI_BIN="$<TARGET_FILE:irods-morphekvg-verify>"
+)
+add_dependencies(test_cli_verify irods-morphekvg-verify)
+
+# 5. Exported plugin_factory symbol parity check
+add_test(NAME test_plugin_symbol
+    COMMAND bash -c "nm -D \"$1\" | grep -E ' [TW] plugin_factory$'" --
+            "$<TARGET_FILE:irods_database_plugin_morphekvg>"
+)
+
+# 6. Automated zero-legacy identifier audit
+add_test(NAME test_zero_legacy_audit
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/zero_legacy_audit.sh"
+                 "${CMAKE_CURRENT_SOURCE_DIR}"
+)
 
 # ============================================================================
 # Standalone Real-Server Microbenchmark Executable
