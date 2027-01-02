@@ -120,6 +120,8 @@ ctest --test-dir build --output-on-failure
 | **Symbol & Zero-Legacy Hygiene** | Exported `plugin_factory` symbol check (`nm -D`) + automated legacy identifier scan (`scripts/zero_legacy_audit.sh`) | `test_plugin_symbol`, `test_zero_legacy_audit` | Valid `plugin_factory` export; **0** legacy `lite3cpp::`/`l3kvg::`/`L3KV`/`lib/lite3-cpp`/`MockL3KVGServer` matches |
 | **Joint iRODS 6 Dual-Plugin Co-Existence** | Simultaneous `dlopen(..., RTLD_NOW \| RTLD_GLOBAL)` of `libmorphekvg.so` + `libirods_rule_engine_plugin-dendron.so` (both DB-first and REP-first load orders) + side-by-side CLI checks | `test_dual_plugin_coexistence` | **0** symbol/ODR conflicts, distinct `plugin_factory` resolution, live `DATABASE_OP_EXECUTE_DENDRON_AST` (SELECT + Z3 UNSAT) + fail-closed REP `rule_exists`/`list_rules`/`exec_rule` in the same process, clean teardown |
 
+**Assurance scope.** The 5 Telos kernels are functionally verified (`strong`, 94 VCs). `CatalogConcurrency` is model-checked within bounds and trace-validated on tested paths. The rest of the plugin (catalog operations, GenQuery compilation, ACL filtering, the iRODS plugin ABI) is hand-written C++ (part of ~32.4k LOC across both iRODS plugins): tested and reviewed, not proven. See [ASSURANCE.md](https://github.com/jasoncoposky/project_dendron/blob/main/docs/ASSURANCE.md).
+
 ### Standalone CLI Examples (`irods-morphekvg-verify`)
 
 ```bash
