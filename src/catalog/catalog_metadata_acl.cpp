@@ -4,6 +4,7 @@
 #include <ctime>
 #include <limits>
 #include <set>
+#include <thread>
 
 namespace irods::morphekvg_catalog {
 
@@ -112,22 +113,142 @@ snowflake_id_t resolve_ticket_sid(CatalogStore& store,
     return store.resolve_id_from_index(EntityType::Ticket, "id", ticket_id_or_str);
 }
 
+uint64_t cas_content_hash(std::string_view raw) noexcept {
+    if (raw.empty()) {
+        return 0;
+    }
+    const uint64_t h = XXH3_64bits(raw.data(), raw.size());
+    return (h == 0) ? 1ULL : h;
+}
+
+std::optional<int64_t> decode_atomic_counter(std::string_view raw) noexcept {
+    if (raw.empty()) {
+        return std::nullopt;
+    }
+    if (auto mb = detail::make_validated_buffer(raw)) {
+        if (auto iv = mb->view().try_get_i64(0, "v"_hk)) {
+            return *iv;
+        }
+    }
+    if (raw.size() == sizeof(int64_t)) {
+        if (auto u = unpack_u64_le(raw)) {
+            return static_cast<int64_t>(*u);
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<int64_t> read_atomic_counter(CatalogImpl& impl, std::string_view key) {
     auto raw = impl.rpc_get_raw_key(impl.local_cluster(), key);
     if (!raw || raw->empty()) {
         return std::nullopt;
     }
-    if (auto mb = detail::make_validated_buffer(*raw)) {
-        if (auto iv = mb->view().try_get_i64(0, "v"_hk)) {
-            return *iv;
+    return decode_atomic_counter(*raw);
+}
+
+enum class CasCounterStatus : uint8_t {
+    Ok = 0,
+    LimitExceeded,
+    Deleted,
+    TransportError,
+};
+
+struct CasCounterResult {
+    CasCounterStatus status = CasCounterStatus::TransportError;
+    int64_t new_val = 0;
+    std::string msg;
+};
+
+template <typename CheckNextFn>
+CasCounterResult cas_advance_counter(CatalogImpl& impl,
+                                     snowflake_id_t sid,
+                                     std::string_view counter_key,
+                                     morphe::HashedKey payload_field,
+                                     int64_t min_expected_val,
+                                     CheckNextFn&& check_next_fn) {
+    constexpr int kMaxCasRetries = 64;
+    for (int attempt = 0; attempt < kMaxCasRetries; ++attempt) {
+        std::optional<std::string> raw_opt;
+        try {
+            raw_opt = impl.rpc_get_raw_key(impl.local_cluster(), counter_key);
+        } catch (const std::exception& e) {
+            return {CasCounterStatus::TransportError, 0, e.what()};
         }
-    }
-    if (raw->size() == sizeof(int64_t)) {
-        if (auto u = unpack_u64_le(*raw)) {
-            return static_cast<int64_t>(*u);
+
+        int64_t cur_val = 0;
+        uint64_t expected_hash = 0;
+        if (!raw_opt || raw_opt->empty()) {
+            // Missing counter key: verify ticket still exists (may be deleted or migrated/DML-created)
+            auto node_buf = impl.rpc_get_node_payload(impl.local_cluster(), sid);
+            if (!node_buf) {
+                if (!impl.rpc_health(impl.local_cluster())) {
+                    return {CasCounterStatus::TransportError, 0,
+                            "MorpheKVG transport failure while reading ticket"};
+                }
+                return {CasCounterStatus::Deleted, 0, "Ticket deleted concurrently"};
+            }
+            cur_val = node_buf->view().try_get_i64(0, payload_field).value_or(0);
+            expected_hash = 0;
+        } else {
+            const auto decoded = decode_atomic_counter(*raw_opt);
+            if (!decoded) {
+                return {CasCounterStatus::TransportError, 0,
+                        "Corrupt ticket atomic counter value"};
+            }
+            cur_val = *decoded;
+            expected_hash = cas_content_hash(*raw_opt);
         }
+
+        const int64_t next_val = check_next_fn(cur_val);
+        if (next_val < 0 || next_val < min_expected_val) {
+            return {CasCounterStatus::LimitExceeded, 0, "Ticket counter limit exceeded"};
+        }
+
+        morphekvg::MutationBatch batch;
+        batch.cas_raw(counter_key, pack_u64_le(static_cast<uint64_t>(next_val)), expected_hash);
+        bool ok = false;
+        try {
+            ok = impl.rpc_execute_batch(impl.local_cluster(), batch);
+        } catch (const std::exception& e) {
+            return {CasCounterStatus::TransportError, 0, e.what()};
+        }
+        if (ok) {
+            return {CasCounterStatus::Ok, next_val, {}};
+        }
+        std::this_thread::yield();
     }
-    return std::nullopt;
+    return {CasCounterStatus::TransportError, 0, "Ticket counter CAS retries exhausted"};
+}
+
+void cas_rollback_counter(CatalogImpl& impl, std::string_view counter_key, int64_t delta) noexcept {
+    if (delta <= 0) {
+        return;
+    }
+    constexpr int kMaxRollbackRetries = 16;
+    for (int attempt = 0; attempt < kMaxRollbackRetries; ++attempt) {
+        try {
+            auto raw_opt = impl.rpc_get_raw_key(impl.local_cluster(), counter_key);
+            if (!raw_opt || raw_opt->empty()) {
+                // Counter key already removed (e.g. concurrent delete_ticket); never resurrect
+                return;
+            }
+            const auto decoded = decode_atomic_counter(*raw_opt);
+            if (!decoded) {
+                return;
+            }
+            const int64_t next_val = (*decoded >= delta) ? (*decoded - delta) : 0;
+            morphekvg::MutationBatch batch;
+            batch.cas_raw(counter_key,
+                          pack_u64_le(static_cast<uint64_t>(next_val)),
+                          cas_content_hash(*raw_opt));
+            if (impl.rpc_execute_batch(impl.local_cluster(), batch)) {
+                return;
+            }
+        } catch (...) {
+            return;
+        }
+        std::this_thread::yield();
+    }
 }
 
 } // namespace
@@ -986,18 +1107,27 @@ irods::error CatalogStore::create_ticket(uint64_t ticket_id,
     buf.set_str(0, "au"_hk, "");
     buf.set_str(0, "ag"_hk, "");
 
+    const std::string zero_le = pack_u64_le(0);
     morphekvg::MutationBatch batch;
     batch.put_node(sid, buf);
     batch.put_raw(index_key_id(EntityType::Ticket, ticket_id), hex);
     batch.put_raw(index_key_ticket_str(ticket_string), hex);
     batch.put_raw(index_key_type_entry(EntityType::Ticket, sid), hex);
+    batch.put_raw(detail::ticket_counter_uc_key(sid), zero_le);
+    batch.put_raw(detail::ticket_counter_wfc_key(sid), zero_le);
+    batch.put_raw(detail::ticket_counter_wbc_key(sid), zero_le);
     if (target_sid != 0) batch.add_edge(sid, "FOR_OBJECT", 1.0, target_sid);
     if (user_sid != 0) batch.add_edge(sid, "OWNED_BY", 1.0, user_sid);
 
     if (!impl_->commit_batch(batch, /*emit_trace=*/false)) {
         return ERROR(SYS_LIBRARY_ERROR, "Failed to create ticket");
     }
-    impl_->trace_create_ticket();
+    bool index_verified = true;
+    if (dendron::trace::enabled()) [[unlikely]] {
+        index_verified = impl_->rpc_get_raw_key(
+            impl_->local_cluster(), index_key_ticket_str(ticket_string)).has_value();
+    }
+    impl_->trace_create_ticket(index_verified);
     return SUCCESS();
 }
 
@@ -1008,6 +1138,7 @@ irods::error CatalogStore::delete_ticket(std::string_view ticket_string,
     if (sid == 0) {
         return ERROR(CAT_TICKET_INVALID, "Ticket not found: " + std::string(ticket_string));
     }
+    std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
     auto buf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
     if (!buf_opt) {
         return ERROR(CAT_TICKET_INVALID, "Ticket payload missing");
@@ -1036,7 +1167,13 @@ irods::error CatalogStore::delete_ticket(std::string_view ticket_string,
     if (!impl_->commit_batch(batch, /*emit_trace=*/false)) {
         return ERROR(SYS_LIBRARY_ERROR, "Failed to delete ticket");
     }
-    impl_->trace_delete_ticket();
+    impl_->purge_ticket_session_files(sid);
+    bool index_verified = true;
+    if (dendron::trace::enabled()) [[unlikely]] {
+        index_verified = !impl_->rpc_get_raw_key(
+            impl_->local_cluster(), index_key_ticket_str(tstr)).has_value();
+    }
+    impl_->trace_delete_ticket(index_verified);
     return SUCCESS();
 }
 
@@ -1050,6 +1187,7 @@ irods::error CatalogStore::modify_ticket(std::string_view ticket_string,
     if (sid == 0) {
         return ERROR(CAT_TICKET_INVALID, "Ticket not found: " + std::string(ticket_string));
     }
+    std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
     auto buf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
     if (!buf_opt) {
         return ERROR(CAT_TICKET_INVALID, "Ticket payload missing");
@@ -1109,18 +1247,15 @@ irods::error CatalogStore::modify_ticket(std::string_view ticket_string,
         return ERROR(CAT_INVALID_ARGUMENT, "Unknown ticket modify op: " + std::string(op));
     }
 
-    // Sync live atomic counters if present before writing modified ticket payload
+    // Sync live atomic counters verbatim without clamping down to a newly lowered limit
     if (const auto live_uc = read_atomic_counter(*impl_, detail::ticket_counter_uc_key(sid))) {
-        const int64_t cur_ul = buf.view().try_get_i64(0, "ul"_hk).value_or(0);
-        buf.set_i64(0, "uc"_hk, (cur_ul > 0 && *live_uc > cur_ul) ? cur_ul : *live_uc);
+        buf.set_i64(0, "uc"_hk, *live_uc);
     }
     if (const auto live_wfc = read_atomic_counter(*impl_, detail::ticket_counter_wfc_key(sid))) {
-        const int64_t cur_wfl = buf.view().try_get_i64(0, "wfl"_hk).value_or(0);
-        buf.set_i64(0, "wfc"_hk, (cur_wfl > 0 && *live_wfc > cur_wfl) ? cur_wfl : *live_wfc);
+        buf.set_i64(0, "wfc"_hk, *live_wfc);
     }
     if (const auto live_wbc = read_atomic_counter(*impl_, detail::ticket_counter_wbc_key(sid))) {
-        const int64_t cur_wbl = buf.view().try_get_i64(0, "wbl"_hk).value_or(0);
-        buf.set_i64(0, "wbc"_hk, (cur_wbl > 0 && *live_wbc > cur_wbl) ? cur_wbl : *live_wbc);
+        buf.set_i64(0, "wbc"_hk, *live_wbc);
     }
     buf.set_str(0, "mt"_hk, detail::now_epoch_string());
     morphekvg::MutationBatch batch;
@@ -1343,7 +1478,7 @@ irods::error CatalogStore::check_ticket_access(std::string_view ticket_str,
         const int64_t payload_wbc = bv.try_get_i64(0, "wbc"_hk).value_or(0);
         const int64_t wbc =
             read_atomic_counter(*impl_, detail::ticket_counter_wbc_key(sid)).value_or(payload_wbc);
-        if (wbl < 0 || wbc < 0 || (wbl > 0 && wbc >= wbl)) {
+        if (kernels::ticket_check_write_bytes(wbc, 1, wbl) < 0) {
             return ERROR(CAT_TICKET_WRITE_BYTES_EXCEEDED, "Ticket write-byte limit exceeded");
         }
     }
@@ -1382,39 +1517,45 @@ irods::error CatalogStore::update_ticket_write_bytes(std::string_view ticket_str
         return ERROR(CAT_TICKET_WRITE_BYTES_EXCEEDED, "Ticket write-byte limit exceeded");
     }
 
-    int64_t new_wbc = 0;
-    try {
-        new_wbc = impl_->rpc_atomic_incr(impl_->local_cluster(), wbc_key, bytes);
-    } catch (const std::exception&) {
-        return ERROR(CAT_TICKET_WRITE_BYTES_EXCEEDED, "Ticket write-byte count overflow");
+    const CasCounterResult cas_res = cas_advance_counter(
+        *impl_,
+        sid,
+        wbc_key,
+        "wbc"_hk,
+        bytes,
+        [&](int64_t cur_wbc) noexcept {
+            return kernels::ticket_check_write_bytes(cur_wbc, bytes, wbl);
+        });
+    if (cas_res.status == CasCounterStatus::Deleted) {
+        return ERROR(CAT_TICKET_INVALID, cas_res.msg);
     }
-
-    const int64_t prev_wbc = new_wbc - bytes;
-    const int64_t checked_wbc = kernels::ticket_check_write_bytes(prev_wbc, bytes, wbl);
-    if (checked_wbc < 0 || checked_wbc != new_wbc) {
-        try {
-            (void)impl_->rpc_atomic_incr(impl_->local_cluster(), wbc_key, -bytes);
-        } catch (...) {
-        }
+    if (cas_res.status == CasCounterStatus::LimitExceeded) {
         return ERROR(CAT_TICKET_WRITE_BYTES_EXCEEDED, "Ticket write-byte limit exceeded");
     }
+    if (cas_res.status != CasCounterStatus::Ok) {
+        return ERROR(SYS_LIBRARY_ERROR, cas_res.msg);
+    }
+    const int64_t new_wbc = cas_res.new_val;
 
     // Synchronize the ticket node payload so GenQuery2 views observe the updated counter
     {
         std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
         auto latest_buf = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
-        morphe::Buffer buf = latest_buf ? std::move(*latest_buf) : std::move(*buf_opt);
-        int64_t live_wbc = read_atomic_counter(*impl_, wbc_key).value_or(new_wbc);
-        if (wbl > 0 && live_wbc > wbl) {
-            live_wbc = wbl;
+        if (!latest_buf) {
+            cas_rollback_counter(*impl_, wbc_key, bytes);
+            return ERROR(CAT_TICKET_INVALID, "Ticket deleted concurrently");
         }
-        const int64_t synced_wbc = std::max(new_wbc, live_wbc);
+        morphe::Buffer buf = std::move(*latest_buf);
+        const int64_t latest_payload_wbc = buf.view().try_get_i64(0, "wbc"_hk).value_or(0);
+        const int64_t live_wbc = read_atomic_counter(*impl_, wbc_key).value_or(new_wbc);
+        const int64_t synced_wbc = std::max({latest_payload_wbc, new_wbc, live_wbc});
         buf.set_i64(0, "wbc"_hk, synced_wbc);
         buf.set_str(0, "mt"_hk, detail::now_epoch_string());
 
         morphekvg::MutationBatch batch;
         batch.put_node(sid, buf);
         if (!impl_->commit_batch(batch, /*emit_trace=*/false)) {
+            cas_rollback_counter(*impl_, wbc_key, bytes);
             return ERROR(SYS_LIBRARY_ERROR, "Failed to update ticket write bytes");
         }
     }
@@ -1441,58 +1582,92 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
     const std::string uc_key = detail::ticket_counter_uc_key(sid);
     const std::string wfc_key = detail::ticket_counter_wfc_key(sid);
 
-    int64_t new_uc = 0;
-    try {
-        new_uc = impl_->rpc_atomic_incr(impl_->local_cluster(), uc_key, 1);
-    } catch (const std::exception&) {
-        return ERROR(CAT_TICKET_USES_EXCEEDED, "Ticket uses count overflow");
+    const CasCounterResult uc_res = cas_advance_counter(
+        *impl_,
+        sid,
+        uc_key,
+        "uc"_hk,
+        1,
+        [&](int64_t cur_uc) noexcept {
+            return kernels::ticket_check_uses(cur_uc, ul);
+        });
+    if (uc_res.status == CasCounterStatus::Deleted) {
+        return ERROR(CAT_TICKET_INVALID, uc_res.msg);
     }
-
-    const int64_t prev_uc = new_uc - 1;
-    const int64_t checked_uc = kernels::ticket_check_uses(prev_uc, ul);
-    if (checked_uc < 0 || checked_uc != new_uc) {
-        try {
-            (void)impl_->rpc_atomic_incr(impl_->local_cluster(), uc_key, -1);
-        } catch (...) {
-        }
+    if (uc_res.status == CasCounterStatus::LimitExceeded) {
         return ERROR(CAT_TICKET_USES_EXCEEDED, "Ticket uses limit exceeded");
     }
+    if (uc_res.status != CasCounterStatus::Ok) {
+        return ERROR(SYS_LIBRARY_ERROR, uc_res.msg);
+    }
+    const int64_t new_uc = uc_res.new_val;
 
     std::string sess_key;
     bool should_record_session_file = false;
     int64_t new_wfc = 0;
-    if (ttype == "write" && data_id != 0) {
-        sess_key = std::string(ticket_str) + ":" + std::to_string(data_id);
-        bool already_in_session = false;
-        {
-            std::lock_guard<std::mutex> lk(impl_->ticket_session_mu);
-            already_in_session = (impl_->ticket_session_files.find(sess_key) !=
-                                  impl_->ticket_session_files.end());
+
+    // RAII guard ensures in-flight session claim is released on any early error/rejection
+    struct SessionClaimGuard {
+        CatalogImpl* impl = nullptr;
+        std::string* key = nullptr;
+        bool active = false;
+
+        void commit() {
+            if (!active) return;
+            {
+                std::lock_guard<std::mutex> lk(impl->ticket_session_mu);
+                impl->ticket_session_inflight.erase(*key);
+                impl->ticket_session_files.insert(*key);
+            }
+            impl->ticket_session_cv.notify_all();
+            active = false;
         }
-        if (!already_in_session) {
-            try {
-                new_wfc = impl_->rpc_atomic_incr(impl_->local_cluster(), wfc_key, 1);
-            } catch (const std::exception&) {
-                try {
-                    (void)impl_->rpc_atomic_incr(impl_->local_cluster(), uc_key, -1);
-                } catch (...) {
-                }
-                return ERROR(CAT_TICKET_WRITE_USES_EXCEEDED, "Ticket write-file count overflow");
+
+        ~SessionClaimGuard() {
+            if (!active) return;
+            {
+                std::lock_guard<std::mutex> lk(impl->ticket_session_mu);
+                impl->ticket_session_inflight.erase(*key);
             }
-            const int64_t prev_wfc = new_wfc - 1;
-            const int64_t checked_wfc = kernels::ticket_check_write_files(prev_wfc, wfl);
-            if (checked_wfc < 0 || checked_wfc != new_wfc) {
-                try {
-                    (void)impl_->rpc_atomic_incr(impl_->local_cluster(), wfc_key, -1);
-                } catch (...) {
-                }
-                try {
-                    (void)impl_->rpc_atomic_incr(impl_->local_cluster(), uc_key, -1);
-                } catch (...) {
-                }
-                return ERROR(CAT_TICKET_WRITE_USES_EXCEEDED, "Ticket write-file limit exceeded");
+            impl->ticket_session_cv.notify_all();
+        }
+    } session_claim{impl_.get(), &sess_key, false};
+
+    if (ttype == "write" && data_id != 0) {
+        sess_key = format_hex64(sid) + ":" + std::to_string(data_id);
+        {
+            std::unique_lock<std::mutex> lk(impl_->ticket_session_mu);
+            impl_->ticket_session_cv.wait(lk, [&]() {
+                return impl_->ticket_session_inflight.find(sess_key) ==
+                       impl_->ticket_session_inflight.end();
+            });
+            if (impl_->ticket_session_files.find(sess_key) == impl_->ticket_session_files.end()) {
+                impl_->ticket_session_inflight.insert(sess_key);
+                session_claim.active = true;
+                should_record_session_file = true;
             }
-            should_record_session_file = true;
+        }
+        if (should_record_session_file) {
+            const CasCounterResult wfc_res = cas_advance_counter(
+                *impl_,
+                sid,
+                wfc_key,
+                "wfc"_hk,
+                1,
+                [&](int64_t cur_wfc) noexcept {
+                    return kernels::ticket_check_write_files(cur_wfc, wfl);
+                });
+            if (wfc_res.status != CasCounterStatus::Ok) {
+                cas_rollback_counter(*impl_, uc_key, 1);
+                if (wfc_res.status == CasCounterStatus::Deleted) {
+                    return ERROR(CAT_TICKET_INVALID, wfc_res.msg);
+                }
+                if (wfc_res.status == CasCounterStatus::LimitExceeded) {
+                    return ERROR(CAT_TICKET_WRITE_USES_EXCEEDED, "Ticket write-file limit exceeded");
+                }
+                return ERROR(SYS_LIBRARY_ERROR, wfc_res.msg);
+            }
+            new_wfc = wfc_res.new_val;
         }
     }
 
@@ -1500,31 +1675,35 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
     {
         std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
         auto latest_buf = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
-        morphe::Buffer buf = latest_buf ? std::move(*latest_buf) : std::move(*buf_opt);
-        int64_t live_uc = read_atomic_counter(*impl_, uc_key).value_or(new_uc);
-        if (ul > 0 && live_uc > ul) {
-            live_uc = ul;
-        }
-        buf.set_i64(0, "uc"_hk, std::max(new_uc, live_uc));
-        if (should_record_session_file) {
-            int64_t live_wfc = read_atomic_counter(*impl_, wfc_key).value_or(new_wfc);
-            if (wfl > 0 && live_wfc > wfl) {
-                live_wfc = wfl;
+        if (!latest_buf) {
+            if (should_record_session_file) {
+                cas_rollback_counter(*impl_, wfc_key, 1);
             }
-            buf.set_i64(0, "wfc"_hk, std::max(new_wfc, live_wfc));
+            cas_rollback_counter(*impl_, uc_key, 1);
+            return ERROR(CAT_TICKET_INVALID, "Ticket deleted concurrently");
+        }
+        morphe::Buffer buf = std::move(*latest_buf);
+        const int64_t latest_payload_uc = buf.view().try_get_i64(0, "uc"_hk).value_or(0);
+        const int64_t live_uc = read_atomic_counter(*impl_, uc_key).value_or(new_uc);
+        buf.set_i64(0, "uc"_hk, std::max({latest_payload_uc, new_uc, live_uc}));
+        if (should_record_session_file) {
+            const int64_t latest_payload_wfc = buf.view().try_get_i64(0, "wfc"_hk).value_or(0);
+            const int64_t live_wfc = read_atomic_counter(*impl_, wfc_key).value_or(new_wfc);
+            buf.set_i64(0, "wfc"_hk, std::max({latest_payload_wfc, new_wfc, live_wfc}));
         }
         buf.set_str(0, "mt"_hk, detail::now_epoch_string());
 
         morphekvg::MutationBatch batch;
         batch.put_node(sid, buf);
         if (!impl_->commit_batch(batch, /*emit_trace=*/false)) {
+            if (should_record_session_file) {
+                cas_rollback_counter(*impl_, wfc_key, 1);
+            }
+            cas_rollback_counter(*impl_, uc_key, 1);
             return ERROR(SYS_LIBRARY_ERROR, "Failed to increment ticket uses");
         }
     }
-    if (should_record_session_file) {
-        std::lock_guard<std::mutex> lk(impl_->ticket_session_mu);
-        impl_->ticket_session_files.insert(std::move(sess_key));
-    }
+    session_claim.commit();
     impl_->trace_use_ticket(new_uc);
     if (should_record_session_file) {
         impl_->trace_record_write_file(new_wfc);

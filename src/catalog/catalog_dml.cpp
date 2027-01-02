@@ -627,6 +627,10 @@ irods::error stage_entity_cleanup_for_remove(CatalogImpl& impl,
         const auto& res = *res_opt;
         for (uint64_t osid : res[0].neighbors) state.batch.del_edge(sid, "FOR_OBJECT", 1.0, osid);
         for (uint64_t usid : res[1].neighbors) state.batch.del_edge(sid, "OWNED_BY", 1.0, usid);
+        state.batch.del_raw(detail::ticket_counter_uc_key(sid));
+        state.batch.del_raw(detail::ticket_counter_wfc_key(sid));
+        state.batch.del_raw(detail::ticket_counter_wbc_key(sid));
+        impl.purge_ticket_session_files(sid);
         return SUCCESS();
     }
 

@@ -272,7 +272,7 @@ irods::error CatalogStore::get_next_sequence_value(std::string_view seq_name, ui
             return ERROR(SYS_LIBRARY_ERROR, "Non-positive sequence value returned");
         }
         out_val = static_cast<uint64_t>(v);
-        impl_->trace_atomic_incr_seq();
+        impl_->trace_atomic_incr_seq(v);
         return SUCCESS();
     } catch (const std::exception& e) {
         return ERROR(SYS_LIBRARY_ERROR, e.what());

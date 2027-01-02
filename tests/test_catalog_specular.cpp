@@ -253,6 +253,10 @@ AstModule build_catalog_concurrency_protocol_ast(const std::string& module_name,
                              .attr("name", Value::from_string("seq"))
                              .attr("init_expr", Value::from_string("0"))
                              .build();
+    const NodeId v_prev_seq = b.node(op_var, NodeCategory::Stmt)
+                                  .attr("name", Value::from_string("prevSeq"))
+                                  .attr("init_expr", Value::from_string("0"))
+                                  .build();
     const NodeId v_batch_ver = b.node(op_var, NodeCategory::Stmt)
                                    .attr("name", Value::from_string("batchVersion"))
                                    .attr("init_expr", Value::from_string("0"))
@@ -317,7 +321,7 @@ AstModule build_catalog_concurrency_protocol_ast(const std::string& module_name,
         b.node(op_act, NodeCategory::Stmt)
             .attr("name", Value::from_string("AtomicIncrSeq"))
             .attr("guard", Value::from_string("seq < MaxSeq"))
-            .attr("effect", Value::from_string("seq' = seq + 1"))
+            .attr("effect", Value::from_string("prevSeq' = seq /\\ seq' = seq + 1"))
             .build();
 
     const NodeId a_delete_ticket =
@@ -348,7 +352,7 @@ AstModule build_catalog_concurrency_protocol_ast(const std::string& module_name,
                                  .build();
     const NodeId inv_seq = b.node(op_inv, NodeCategory::Stmt)
                                .attr("name", Value::from_string("MonotonicSequence"))
-                               .attr("expr", Value::from_string("seq >= 0"))
+                               .attr("expr", Value::from_string("seq >= prevSeq /\\ prevSeq >= 0"))
                                .build();
 
     const NodeId root =
@@ -364,6 +368,7 @@ AstModule build_catalog_concurrency_protocol_ast(const std::string& module_name,
             .child(v_write_files)
             .child(v_write_bytes)
             .child(v_seq)
+            .child(v_prev_seq)
             .child(v_batch_ver)
             .child(v_index_ver)
             .child(v_ticket_active)
@@ -693,10 +698,13 @@ TEST(CatalogSpecularTest, LoopARealCatalogStoreTraceValidationPasses) {
         CatalogStore store(cfg);
         ASSERT_TRUE(store.connect().ok());
 
-        // 1. AtomicIncrSeq
-        uint64_t seq_val = 0;
-        ASSERT_TRUE(store.get_next_sequence_value("specular_seq", seq_val).ok());
-        EXPECT_GE(seq_val, uint64_t{1});
+        // 1. AtomicIncrSeq (verify real server-returned monotonic sequence values)
+        uint64_t seq_val1 = 0;
+        uint64_t seq_val2 = 0;
+        ASSERT_TRUE(store.get_next_sequence_value("specular_seq", seq_val1).ok());
+        ASSERT_TRUE(store.get_next_sequence_value("specular_seq", seq_val2).ok());
+        EXPECT_EQ(seq_val1, uint64_t{1});
+        EXPECT_EQ(seq_val2, uint64_t{2});
 
         // 2. CommitBatch (explicit AVU metadata write)
         avu meta;
@@ -939,6 +947,216 @@ TEST(CatalogSpecularTest, LiveMultiThreadTicketLinearizability) {
 
     std::printf("[morphekvg-specular] Live 4-thread ticket linearizability PASS: uses=%d/5 bytes=%d/1000\n",
                 uses_ok.load(), bytes_ok.load() * 200);
+}
+
+// =============================================================================
+// Pillar 5 — Migrated Ticket Counter Preservation, Concurrent Delete No-Resurrection,
+//            and Same-Store Session Deduplication
+// =============================================================================
+TEST(CatalogSpecularTest, TicketMigrationPreservationAndConcurrentDeleteNoResurrection) {
+    irods::morphekvg_test::MorphekvgServerProcess server;
+    server.start(1);
+
+    CatalogConfig cfg;
+    cfg.endpoints = {server.endpoint()};
+    cfg.local_cluster_id = 1;
+    cfg.local_zone_name = "tempZone";
+    cfg.admin_user = "rods";
+    cfg.default_resource = "demoResc";
+    cfg.default_resource_vault = "/vault/demoResc";
+
+    CatalogStore store(cfg);
+    ASSERT_TRUE(store.connect().ok());
+    ASSERT_TRUE(store.initialize_catalog().ok());
+
+    collection c;
+    c.name = "/tempZone/home/rods/mig_dir";
+    c.parent_name = "/tempZone/home/rods";
+    c.owner_name = "rods";
+    c.owner_zone = "tempZone";
+    coll_id_t cid = 0;
+    ASSERT_TRUE(store.register_collection(c, cid).ok());
+
+    data_object dobj;
+    dobj.coll_id = cid;
+    dobj.coll_name = c.name;
+    dobj.name = "mig.dat";
+    dobj.full_path = c.name + "/mig.dat";
+    dobj.owner_name = "rods";
+    dobj.owner_zone = "tempZone";
+    dobj.size = 1024;
+    data_id_t did = 0;
+    ASSERT_TRUE(store.register_data_object(dobj, did).ok());
+
+    snowflake_id_t data_sid = 0;
+    EntityType et = EntityType::Collection;
+    ASSERT_TRUE(store.resolve_path(dobj.full_path, data_sid, et).ok());
+    const snowflake_id_t user_sid = store.resolve_user("rods", "tempZone");
+    ASSERT_NE(user_sid, snowflake_id_t{0});
+
+    // 1. Migrated ticket with non-zero payload uc=3, wbc=600 and MISSING tkt:* raw keys
+    ASSERT_TRUE(store.create_ticket(0, "mig_tkt", "write",
+                                    data_sid, EntityType::DataObject,
+                                    user_sid, "rods")
+                    .ok());
+    ASSERT_TRUE(store.modify_ticket("mig_tkt", "uses", "5", "", "rods", true).ok());
+    ASSERT_TRUE(store.modify_ticket("mig_tkt", "write-file", "0", "", "rods", true).ok());
+    ASSERT_TRUE(store.modify_ticket("mig_tkt", "write-byte", "1000", "", "rods", true).ok());
+
+    const snowflake_id_t mig_sid = store.resolve_id_from_index(EntityType::Ticket, "str", "mig_tkt");
+    ASSERT_NE(mig_sid, snowflake_id_t{0});
+    const std::string mig_hex = format_hex64(mig_sid);
+
+    // Simulate pre-upgrade state: non-zero payload counters, no tkt:* raw counter keys
+    {
+        auto buf = store.get_client()->get_node_payload(1, mig_sid);
+        ASSERT_TRUE(buf.has_value());
+        buf->set_i64(0, "uc"_hk, 3);
+        buf->set_i64(0, "wbc"_hk, 600);
+
+        morphekvg::MutationBatch patch;
+        patch.put_node(mig_sid, *buf);
+        patch.del_raw("tkt:uc:" + mig_hex);
+        patch.del_raw("tkt:wfc:" + mig_hex);
+        patch.del_raw("tkt:wbc:" + mig_hex);
+        ASSERT_TRUE(store.get_client()->execute_batch(1, patch));
+    }
+
+    // First 2 uses advance 3 -> 4 -> 5; 3rd MUST be rejected (NOT reset to 0!)
+    ASSERT_TRUE(store.increment_ticket_uses("mig_tkt", 0).ok());
+    ASSERT_TRUE(store.increment_ticket_uses("mig_tkt", 0).ok());
+    EXPECT_EQ(store.increment_ticket_uses("mig_tkt", 0).code(), CAT_TICKET_USES_EXCEEDED);
+
+    // Write bytes: 600 + 300 = 900 ok; 900 + 200 rejected; 900 + 100 = 1000 ok; +1 rejected
+    ASSERT_TRUE(store.update_ticket_write_bytes("mig_tkt", data_sid, 300).ok());
+    EXPECT_EQ(store.update_ticket_write_bytes("mig_tkt", data_sid, 200).code(),
+              CAT_TICKET_WRITE_BYTES_EXCEEDED);
+    ASSERT_TRUE(store.update_ticket_write_bytes("mig_tkt", data_sid, 100).ok());
+    EXPECT_EQ(store.update_ticket_write_bytes("mig_tkt", data_sid, 1).code(),
+              CAT_TICKET_WRITE_BYTES_EXCEEDED);
+
+    {
+        auto buf = store.get_client()->get_node_payload(1, mig_sid);
+        ASSERT_TRUE(buf.has_value());
+        EXPECT_EQ(buf->view().try_get_i64(0, "uc"_hk).value_or(-1), 5);
+        EXPECT_EQ(buf->view().try_get_i64(0, "wbc"_hk).value_or(-1), 1000);
+    }
+
+    // 2. Concurrent delete MUST NEVER resurrect a deleted ticket or leak tkt:* keys
+    ASSERT_TRUE(store.create_ticket(0, "del_race_tkt", "write",
+                                    data_sid, EntityType::DataObject,
+                                    user_sid, "rods")
+                    .ok());
+    ASSERT_TRUE(store.modify_ticket("del_race_tkt", "uses", "100", "", "rods", true).ok());
+    ASSERT_TRUE(store.modify_ticket("del_race_tkt", "write-byte", "100000", "", "rods", true).ok());
+    const snowflake_id_t del_sid =
+        store.resolve_id_from_index(EntityType::Ticket, "str", "del_race_tkt");
+    ASSERT_NE(del_sid, snowflake_id_t{0});
+    const std::string del_hex = format_hex64(del_sid);
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> unexpected_err{0};
+    std::vector<std::thread> threads;
+
+    for (int t = 0; t < 3; ++t) {
+        threads.emplace_back([&, t]() {
+            CatalogStore w(cfg);
+            if (!w.connect().ok()) {
+                unexpected_err.fetch_add(1);
+                ready.fetch_add(1);
+                return;
+            }
+            ready.fetch_add(1);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 20; ++i) {
+                auto e = (t % 2 == 0)
+                             ? w.increment_ticket_uses("del_race_tkt", 0)
+                             : w.update_ticket_write_bytes("del_race_tkt", data_sid, 10);
+                if (!e.ok() && e.code() != CAT_TICKET_INVALID &&
+                    e.code() != CAT_TICKET_USES_EXCEEDED &&
+                    e.code() != CAT_TICKET_WRITE_BYTES_EXCEEDED) {
+                    unexpected_err.fetch_add(1);
+                }
+            }
+        });
+    }
+    threads.emplace_back([&]() {
+        CatalogStore deleter(cfg);
+        if (!deleter.connect().ok()) {
+            unexpected_err.fetch_add(1);
+            ready.fetch_add(1);
+            return;
+        }
+        ready.fetch_add(1);
+        while (!go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::yield();
+        auto derr = deleter.delete_ticket("del_race_tkt", "rods", true);
+        if (!derr.ok()) {
+            unexpected_err.fetch_add(1);
+        }
+    });
+
+    while (ready.load(std::memory_order_acquire) < 4) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    EXPECT_EQ(unexpected_err.load(), 0);
+    EXPECT_EQ(store.resolve_id_from_index(EntityType::Ticket, "str", "del_race_tkt"),
+              snowflake_id_t{0});
+    EXPECT_FALSE(store.get_client()->get_node_payload(1, del_sid).has_value());
+    EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:uc:" + del_hex).has_value());
+    EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:wfc:" + del_hex).has_value());
+    EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:wbc:" + del_hex).has_value());
+
+    // 3. Same-store concurrent writes to identical (sid, data_id) MUST NOT double-count wfc
+    ASSERT_TRUE(store.create_ticket(0, "sess_dedup_tkt", "write",
+                                    data_sid, EntityType::DataObject,
+                                    user_sid, "rods")
+                    .ok());
+    ASSERT_TRUE(store.modify_ticket("sess_dedup_tkt", "uses", "20", "", "rods", true).ok());
+    ASSERT_TRUE(store.modify_ticket("sess_dedup_tkt", "write-file", "1", "", "rods", true).ok());
+    const snowflake_id_t sess_sid =
+        store.resolve_id_from_index(EntityType::Ticket, "str", "sess_dedup_tkt");
+    ASSERT_NE(sess_sid, snowflake_id_t{0});
+
+    std::atomic<int> sess_ready{0};
+    std::atomic<bool> sess_go{false};
+    std::atomic<int> sess_ok{0};
+    std::vector<std::thread> sess_threads;
+    for (int t = 0; t < 4; ++t) {
+        sess_threads.emplace_back([&]() {
+            sess_ready.fetch_add(1);
+            while (!sess_go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            if (store.increment_ticket_uses("sess_dedup_tkt", did).ok()) {
+                sess_ok.fetch_add(1);
+            }
+        });
+    }
+    while (sess_ready.load(std::memory_order_acquire) < 4) {
+        std::this_thread::yield();
+    }
+    sess_go.store(true, std::memory_order_release);
+    for (auto& th : sess_threads) {
+        th.join();
+    }
+    EXPECT_EQ(sess_ok.load(), 4);
+    {
+        auto buf = store.get_client()->get_node_payload(1, sess_sid);
+        ASSERT_TRUE(buf.has_value());
+        EXPECT_EQ(buf->view().try_get_i64(0, "uc"_hk).value_or(-1), 4);
+        EXPECT_EQ(buf->view().try_get_i64(0, "wfc"_hk).value_or(-1), 1);
+    }
 }
 
 } // namespace

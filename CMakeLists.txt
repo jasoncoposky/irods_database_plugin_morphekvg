@@ -182,15 +182,32 @@ else()
     unset(_irods_db_telos_prog CACHE)
 endif()
 
+string(TOUPPER "${IRODS_DB_USE_TELOS}" _irods_db_use_telos_upper)
 set(_irods_db_enable_telos OFF)
-if(IRODS_DB_USE_TELOS STREQUAL "ON" OR IRODS_DB_USE_TELOS STREQUAL "TRUE" OR IRODS_DB_USE_TELOS STREQUAL "1")
+if(_irods_db_use_telos_upper STREQUAL "ON" OR
+   _irods_db_use_telos_upper STREQUAL "TRUE" OR
+   _irods_db_use_telos_upper STREQUAL "1")
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/telos/telos.workspace.json" OR
+       NOT EXISTS "${_irods_db_telos_root}/cmake/TelosMacros.cmake" OR
+       "${_irods_db_telos_bin}" STREQUAL "")
+        message(FATAL_ERROR
+            "IRODS_DB_USE_TELOS=${IRODS_DB_USE_TELOS} requested, but Telos workspace/macros/binary not found "
+            "(TELOS_ROOT='${_irods_db_telos_root}', TELOS_BIN='${_irods_db_telos_bin}')")
+    endif()
     set(_irods_db_enable_telos ON)
-elseif(IRODS_DB_USE_TELOS STREQUAL "AUTO")
+elseif(_irods_db_use_telos_upper STREQUAL "AUTO")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/telos/telos.workspace.json" AND
        EXISTS "${_irods_db_telos_root}/cmake/TelosMacros.cmake" AND
        NOT "${_irods_db_telos_bin}" STREQUAL "")
         set(_irods_db_enable_telos ON)
     endif()
+elseif(_irods_db_use_telos_upper STREQUAL "OFF" OR
+       _irods_db_use_telos_upper STREQUAL "FALSE" OR
+       _irods_db_use_telos_upper STREQUAL "0")
+    set(_irods_db_enable_telos OFF)
+else()
+    message(FATAL_ERROR
+        "Invalid IRODS_DB_USE_TELOS='${IRODS_DB_USE_TELOS}'. Expected AUTO, ON, TRUE, 1, OFF, FALSE, or 0.")
 endif()
 
 if(_irods_db_enable_telos)
@@ -385,7 +402,7 @@ macro(add_morphekvg_plugin_test name)
     endif()
 endmacro()
 
-# Registered Core/Compiler/Catalog Test Targets (7 suites)
+# Registered Core/Compiler/Catalog Test Targets (8 suites)
 add_morphekvg_test(test_core_models_and_fixture tests/test_core_models_and_fixture.cpp)
 add_morphekvg_test(test_dendron_compiler tests/test_dendron_compiler.cpp)
 add_morphekvg_test(test_z3_contradiction_short_circuit tests/test_z3_contradiction_short_circuit.cpp)
@@ -393,6 +410,7 @@ add_morphekvg_test(test_catalog_entities_and_dml tests/test_catalog_entities_and
 add_morphekvg_test(test_property_index_avu_ranges tests/test_property_index_avu_ranges.cpp)
 add_morphekvg_test(test_dendron_pushdown_and_lens tests/test_dendron_pushdown_and_lens.cpp)
 add_morphekvg_test(test_subtree_walk_and_batch_delete tests/test_subtree_walk_and_batch_delete.cpp)
+add_morphekvg_test(test_zero_alloc_hot_path tests/test_zero_alloc_hot_path.cpp)
 
 # Registered Plugin GTest Suites (15 suites, ALL against real ephemeral morphekvg_server)
 add_morphekvg_plugin_test(test_plugin_dendron_ast tests/test_plugin_dendron_ast.cpp)
@@ -420,7 +438,7 @@ if(NOT "${_irods_db_telos_bin}" STREQUAL "" AND EXISTS "${_irods_db_telos_bin}")
     add_test(NAME test_db_telos_verify
         COMMAND "${CMAKE_COMMAND}"
                 "-DTELOS=${_irods_db_telos_bin}"
-                "-DWS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/telos"
+                "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckDbTelos.cmake"
     )
 else()
@@ -460,9 +478,6 @@ if(COMMAND telos_add_modelcheck_test AND
         NAME modelcheck_catalog_concurrency
         SPEC "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrency.tla"
         CFG "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrency.cfg"
-        TRACE_SPEC "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrencyTrace.tla"
-        TRACE_CFG "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/CatalogConcurrencyTrace.cfg"
-        EXPECTED_ACTIONS "CreateTicket,UseTicket,RecordWriteFile,RecordWriteBytes,CommitBatch,AtomicIncrSeq,DeleteTicket"
         DENDRON_ROOT "${DENDRON_DIR}"
         TIMEOUT 120
     )

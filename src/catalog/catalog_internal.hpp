@@ -22,6 +22,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -545,8 +546,22 @@ public:
     compiler::DendronQueryCompiler query_compiler;
 
     std::mutex ticket_session_mu;
+    std::condition_variable ticket_session_cv;
     std::unordered_set<std::string> ticket_session_files;
+    std::unordered_set<std::string> ticket_session_inflight;
     std::mutex ticket_sync_mu;
+
+    void purge_ticket_session_files(snowflake_id_t sid) {
+        const std::string prefix = format_hex64(sid) + ":";
+        std::lock_guard<std::mutex> lk(ticket_session_mu);
+        for (auto it = ticket_session_files.begin(); it != ticket_session_files.end();) {
+            if (it->rfind(prefix, 0) == 0) {
+                it = ticket_session_files.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     // Zero-overhead Specular NDJSON trace state (touched ONLY when dendron::trace::enabled())
     struct SpecularTraceState {
@@ -555,22 +570,24 @@ public:
         int64_t write_files = 0;
         int64_t write_bytes = 0;
         int64_t seq = 0;
+        int64_t prev_seq = 0;
         int64_t batch_version = 0;
         int64_t index_version = 0;
         bool ticket_active = false;
     } specular_trace;
 
     void emit_specular_locked(std::string_view action) noexcept {
-        char json_buf[256];
+        char json_buf[320];
         const int n = std::snprintf(
             json_buf,
             sizeof(json_buf),
             "{\"uses\":%lld,\"writeFiles\":%lld,\"writeBytes\":%lld,\"seq\":%lld,"
-            "\"batchVersion\":%lld,\"indexVersion\":%lld,\"ticketActive\":%s}",
+            "\"prevSeq\":%lld,\"batchVersion\":%lld,\"indexVersion\":%lld,\"ticketActive\":%s}",
             static_cast<long long>(specular_trace.uses),
             static_cast<long long>(specular_trace.write_files),
             static_cast<long long>(specular_trace.write_bytes),
             static_cast<long long>(specular_trace.seq),
+            static_cast<long long>(specular_trace.prev_seq),
             static_cast<long long>(specular_trace.batch_version),
             static_cast<long long>(specular_trace.index_version),
             specular_trace.ticket_active ? "true" : "false");
@@ -582,7 +599,7 @@ public:
         }
     }
 
-    void trace_create_ticket() noexcept {
+    void trace_create_ticket(bool index_verified) noexcept {
         if (!dendron::trace::enabled()) [[likely]] {
             return;
         }
@@ -592,7 +609,9 @@ public:
         specular_trace.write_files = 0;
         specular_trace.write_bytes = 0;
         ++specular_trace.batch_version;
-        ++specular_trace.index_version;
+        if (index_verified) {
+            ++specular_trace.index_version;
+        }
         emit_specular_locked("CreateTicket");
     }
 
@@ -623,26 +642,29 @@ public:
         emit_specular_locked("RecordWriteBytes");
     }
 
-    void trace_commit_batch() noexcept {
+    void trace_commit_batch(bool index_verified) noexcept {
         if (!dendron::trace::enabled()) [[likely]] {
             return;
         }
         std::lock_guard<std::mutex> lk(specular_trace.mu);
         ++specular_trace.batch_version;
-        ++specular_trace.index_version;
+        if (index_verified) {
+            ++specular_trace.index_version;
+        }
         emit_specular_locked("CommitBatch");
     }
 
-    void trace_atomic_incr_seq() noexcept {
+    void trace_atomic_incr_seq(int64_t observed_seq) noexcept {
         if (!dendron::trace::enabled()) [[likely]] {
             return;
         }
         std::lock_guard<std::mutex> lk(specular_trace.mu);
-        ++specular_trace.seq;
+        specular_trace.prev_seq = specular_trace.seq;
+        specular_trace.seq = observed_seq;
         emit_specular_locked("AtomicIncrSeq");
     }
 
-    void trace_delete_ticket() noexcept {
+    void trace_delete_ticket(bool index_verified) noexcept {
         if (!dendron::trace::enabled()) [[likely]] {
             return;
         }
@@ -652,7 +674,9 @@ public:
         specular_trace.write_files = 0;
         specular_trace.write_bytes = 0;
         ++specular_trace.batch_version;
-        ++specular_trace.index_version;
+        if (index_verified) {
+            ++specular_trace.index_version;
+        }
         emit_specular_locked("DeleteTicket");
     }
 
@@ -798,16 +822,72 @@ public:
 
     // ---- Shared Commit / Batch Flushing ----
 
+    struct TraceProbe {
+        bool has_raw = false;
+        bool expect_present = true;
+        std::string raw_key;
+        bool has_node = false;
+        uint64_t node_id = 0;
+    };
+
+    [[nodiscard]] TraceProbe capture_trace_probe(const morphekvg::MutationBatch& batch) const {
+        TraceProbe probe;
+        const size_t n = batch.size();
+        for (size_t i = n; i > 0; --i) {
+            const auto item = batch.get(i - 1);
+            if ((item.op == morphekvg::MutationOp::PutRaw ||
+                 item.op == morphekvg::MutationOp::CasRaw) &&
+                !item.key.empty()) {
+                probe.has_raw = true;
+                probe.expect_present = true;
+                probe.raw_key.assign(item.key);
+                return probe;
+            }
+            if (item.op == morphekvg::MutationOp::DelRaw && !item.key.empty()) {
+                probe.has_raw = true;
+                probe.expect_present = false;
+                probe.raw_key.assign(item.key);
+                return probe;
+            }
+            if (!probe.has_node &&
+                (item.op == morphekvg::MutationOp::PutNode ||
+                 item.op == morphekvg::MutationOp::DelNode) &&
+                item.src != 0) {
+                probe.has_node = true;
+                probe.expect_present = (item.op == morphekvg::MutationOp::PutNode);
+                probe.node_id = item.src;
+            }
+        }
+        return probe;
+    }
+
+    [[nodiscard]] bool verify_trace_probe(const TraceProbe& probe) {
+        if (probe.has_raw) {
+            const auto raw = rpc_get_raw_key(cfg.local_cluster_id, probe.raw_key);
+            return probe.expect_present ? raw.has_value() : !raw.has_value();
+        }
+        if (probe.has_node) {
+            const auto node = rpc_get_node_payload_raw(cfg.local_cluster_id, probe.node_id);
+            return probe.expect_present ? node.has_value() : !node.has_value();
+        }
+        return true;
+    }
+
     [[nodiscard]] bool commit_batch(morphekvg::MutationBatch& batch, bool emit_trace = true) {
         if (batch.empty()) {
             return true;
+        }
+        const bool want_trace = emit_trace && dendron::trace::enabled();
+        TraceProbe probe;
+        if (want_trace) [[unlikely]] {
+            probe = capture_trace_probe(batch);
         }
         const bool ok = rpc_execute_batch(cfg.local_cluster_id, batch);
         batch.clear();
         if (ok) {
             CatalogStore::bump_write_generation();
-            if (emit_trace) {
-                trace_commit_batch();
+            if (want_trace) [[unlikely]] {
+                trace_commit_batch(verify_trace_probe(probe));
             }
         }
         return ok;
@@ -819,15 +899,7 @@ public:
         if (batch.size() < chunk_limit) {
             return true;
         }
-        const bool ok = rpc_execute_batch(cfg.local_cluster_id, batch);
-        batch.clear();
-        if (ok) {
-            CatalogStore::bump_write_generation();
-            if (emit_trace) {
-                trace_commit_batch();
-            }
-        }
-        return ok;
+        return commit_batch(batch, emit_trace);
     }
 
     [[nodiscard]] uint16_t local_cluster() const noexcept {

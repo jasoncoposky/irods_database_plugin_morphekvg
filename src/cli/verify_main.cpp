@@ -36,12 +36,63 @@ std::string trim_ws(std::string_view sv) {
     return std::string(sv);
 }
 
+std::string dump_json_safe(const nlohmann::json& j) {
+    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 bool has_valid_endpoint_scheme(std::string_view ep) noexcept {
+    auto has_bad_char = [](std::string_view sv) noexcept {
+        for (unsigned char c : sv) {
+            if (c <= 0x20u || c == 0x7fu) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     if (ep.rfind("tcp://", 0) == 0) {
-        return ep.size() > 6;
+        const std::string_view rest = ep.substr(6);
+        if (rest.empty() || has_bad_char(rest)) {
+            return false;
+        }
+        std::string_view host;
+        std::string_view port_sv;
+        if (rest.front() == '[') {
+            const size_t rb = rest.find(']');
+            if (rb == std::string_view::npos || rb <= 1 || rb + 2 >= rest.size() ||
+                rest[rb + 1] != ':') {
+                return false;
+            }
+            host = rest.substr(1, rb - 1);
+            port_sv = rest.substr(rb + 2);
+        } else {
+            const size_t colon = rest.find(':');
+            if (colon == std::string_view::npos || colon == 0 || colon + 1 >= rest.size()) {
+                return false;
+            }
+            host = rest.substr(0, colon);
+            port_sv = rest.substr(colon + 1);
+            if (port_sv.find(':') != std::string_view::npos) {
+                return false;
+            }
+        }
+        if (host.empty() || port_sv.empty() || port_sv.size() > 5) {
+            return false;
+        }
+        for (char c : port_sv) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        int64_t port = 0;
+        const auto [ptr, ec] =
+            std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), port);
+        return ec == std::errc{} && ptr == port_sv.data() + port_sv.size() &&
+               port >= 1 && port <= 65535;
     }
     if (ep.rfind("ipc://", 0) == 0) {
-        return ep.size() > 6;
+        const std::string_view rest = ep.substr(6);
+        return !rest.empty() && !has_bad_char(rest);
     }
     return false;
 }
@@ -78,7 +129,7 @@ int cmd_validate_config(const std::string& path) {
     if (!ifs.is_open()) {
         out["ok"] = false;
         out["errors"] = nlohmann::json::array({"Failed to open config file: " + path});
-        std::cout << out.dump() << '\n';
+        std::cout << dump_json_safe(out) << '\n';
         return 1;
     }
 
@@ -88,14 +139,14 @@ int cmd_validate_config(const std::string& path) {
     } catch (const std::exception& e) {
         out["ok"] = false;
         out["errors"] = nlohmann::json::array({std::string("JSON parse error: ") + e.what()});
-        std::cout << out.dump() << '\n';
+        std::cout << dump_json_safe(out) << '\n';
         return 1;
     }
 
     if (!root.is_object()) {
         out["ok"] = false;
         out["errors"] = nlohmann::json::array({"Root JSON value must be an object"});
-        std::cout << out.dump() << '\n';
+        std::cout << dump_json_safe(out) << '\n';
         return 1;
     }
 
@@ -108,21 +159,25 @@ int cmd_validate_config(const std::string& path) {
     };
 
     const nlohmann::json* spec = nullptr;
-    if (root.contains("plugin_configuration") && root.at("plugin_configuration").is_object()) {
-        const auto& pc = root.at("plugin_configuration");
-        if (!pc.contains("database") || !pc.at("database").is_object()) {
-            errors.push_back("Missing object plugin_configuration.database");
+    if (root.contains("plugin_configuration")) {
+        if (!root.at("plugin_configuration").is_object()) {
+            errors.push_back("plugin_configuration must be a JSON object");
         } else {
-            const auto& db = pc.at("database");
-            if (db.contains("morphekvg") && db.at("morphekvg").is_object()) {
-                spec = unwrap_specific(db.at("morphekvg"));
-            } else if (db.contains("l3kvg") && db.at("l3kvg").is_object()) {
-                spec = unwrap_specific(db.at("l3kvg"));
-            } else if (db.contains("plugin_specific_configuration") &&
-                       db.at("plugin_specific_configuration").is_object()) {
-                spec = &db.at("plugin_specific_configuration");
+            const auto& pc = root.at("plugin_configuration");
+            if (!pc.contains("database") || !pc.at("database").is_object()) {
+                errors.push_back("Missing object plugin_configuration.database");
             } else {
-                errors.push_back("Missing morphekvg/l3kvg database plugin stanza");
+                const auto& db = pc.at("database");
+                if (db.contains("morphekvg") && db.at("morphekvg").is_object()) {
+                    spec = unwrap_specific(db.at("morphekvg"));
+                } else if (db.contains("l3kvg") && db.at("l3kvg").is_object()) {
+                    spec = unwrap_specific(db.at("l3kvg"));
+                } else if (db.contains("plugin_specific_configuration") &&
+                           db.at("plugin_specific_configuration").is_object()) {
+                    spec = &db.at("plugin_specific_configuration");
+                } else {
+                    errors.push_back("Missing morphekvg/l3kvg database plugin stanza");
+                }
             }
         }
     } else if (root.contains("morphekvg") && root.at("morphekvg").is_object()) {
@@ -276,7 +331,7 @@ int cmd_validate_config(const std::string& path) {
     out["federated_zones"] = federated_count;
     out["telos_enabled"] = irods::morphekvg_catalog::kernels::kUsingCompiledTelos;
     out["errors"] = errors;
-    std::cout << out.dump() << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return ok ? 0 : 1;
 }
 
@@ -301,6 +356,9 @@ bool parse_and_compile_sql(const std::string& sql,
     } catch (const std::exception& e) {
         out_error = e.what();
         return false;
+    } catch (...) {
+        out_error = "Unknown internal error while compiling GenQuery2 SQL";
+        return false;
     }
 }
 
@@ -311,7 +369,7 @@ int cmd_compile_query(const std::string& sql) {
         nlohmann::json out;
         out["ok"] = false;
         out["error"] = err;
-        std::cout << out.dump() << '\n';
+        std::cout << dump_json_safe(out) << '\n';
         return 1;
     }
 
@@ -323,7 +381,7 @@ int cmd_compile_query(const std::string& sql) {
     out["is_unsat"] = compiled.is_unsat;
     out["predicate_bytes"] = compiled.has_predicate ? compiled.predicate_l3.size() : 0u;
     out["lens_bytes"] = compiled.has_lens ? compiled.lens_l3.size() : 0u;
-    std::cout << out.dump() << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 
@@ -334,7 +392,7 @@ int cmd_check_unsat(const std::string& sql) {
         nlohmann::json out;
         out["ok"] = false;
         out["error"] = err;
-        std::cout << out.dump() << '\n';
+        std::cout << dump_json_safe(out) << '\n';
         return 1;
     }
 
@@ -346,7 +404,7 @@ int cmd_check_unsat(const std::string& sql) {
 #else
     out["z3_enabled"] = false;
 #endif
-    std::cout << out.dump() << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 
@@ -356,8 +414,8 @@ int cmd_health(const std::string& endpoint, int64_t cluster_id) {
     out["cluster_id"] = cluster_id;
     if (!has_valid_endpoint_scheme(endpoint) || cluster_id < 1 || cluster_id > 65535) {
         out["ok"] = false;
-        out["error"] = "Invalid endpoint or cluster_id (expected tcp:// or ipc:// and 1..65535)";
-        std::cout << out.dump() << '\n';
+        out["error"] = "Invalid endpoint or cluster_id (expected tcp://host:port or ipc://path and 1..65535)";
+        std::cout << dump_json_safe(out) << '\n';
         return 1;
     }
 
@@ -372,66 +430,80 @@ int cmd_health(const std::string& endpoint, int64_t cluster_id) {
     }
 
     out["ok"] = ok;
-    std::cout << out.dump() << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return ok ? 0 : 1;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
+    try {
+        if (argc < 2) {
+            print_usage(std::cerr);
+            return 2;
+        }
+        const std::string_view subcmd(argv[1]);
+        if (subcmd == "--help" || subcmd == "-h" || subcmd == "help") {
+            print_usage(std::cout);
+            return 0;
+        }
+        if (subcmd == "validate-config") {
+            if (argc != 3) {
+                print_usage(std::cerr);
+                return 2;
+            }
+            return cmd_validate_config(argv[2]);
+        }
+        if (subcmd == "compile-query") {
+            if (argc != 3) {
+                print_usage(std::cerr);
+                return 2;
+            }
+            return cmd_compile_query(argv[2]);
+        }
+        if (subcmd == "check-unsat") {
+            if (argc != 3) {
+                print_usage(std::cerr);
+                return 2;
+            }
+            return cmd_check_unsat(argv[2]);
+        }
+        if (subcmd == "health") {
+            if (argc < 3 || argc > 4) {
+                print_usage(std::cerr);
+                return 2;
+            }
+            int64_t cid = 1;
+            if (argc == 4) {
+                const std::string_view sv(argv[3]);
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), cid);
+                if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+                    nlohmann::json out;
+                    out["ok"] = false;
+                    out["endpoint"] = argv[2];
+                    out["cluster_id"] = argv[3];
+                    out["error"] = "Invalid integer cluster_id";
+                    std::cout << dump_json_safe(out) << '\n';
+                    return 1;
+                }
+            }
+            return cmd_health(argv[2], cid);
+        }
+
+        std::cerr << "Unknown subcommand: " << subcmd << '\n';
         print_usage(std::cerr);
         return 2;
+    } catch (const std::exception& e) {
+        nlohmann::json out;
+        out["ok"] = false;
+        out["error"] = std::string("Unhandled exception: ") + e.what();
+        std::cout << dump_json_safe(out) << '\n';
+        return 1;
+    } catch (...) {
+        nlohmann::json out;
+        out["ok"] = false;
+        out["error"] = "Unhandled unknown exception";
+        std::cout << dump_json_safe(out) << '\n';
+        return 1;
     }
-    const std::string_view subcmd(argv[1]);
-    if (subcmd == "--help" || subcmd == "-h" || subcmd == "help") {
-        print_usage(std::cout);
-        return 0;
-    }
-    if (subcmd == "validate-config") {
-        if (argc != 3) {
-            print_usage(std::cerr);
-            return 2;
-        }
-        return cmd_validate_config(argv[2]);
-    }
-    if (subcmd == "compile-query") {
-        if (argc != 3) {
-            print_usage(std::cerr);
-            return 2;
-        }
-        return cmd_compile_query(argv[2]);
-    }
-    if (subcmd == "check-unsat") {
-        if (argc != 3) {
-            print_usage(std::cerr);
-            return 2;
-        }
-        return cmd_check_unsat(argv[2]);
-    }
-    if (subcmd == "health") {
-        if (argc < 3 || argc > 4) {
-            print_usage(std::cerr);
-            return 2;
-        }
-        int64_t cid = 1;
-        if (argc == 4) {
-            const std::string_view sv(argv[3]);
-            const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), cid);
-            if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
-                nlohmann::json out;
-                out["ok"] = false;
-                out["endpoint"] = argv[2];
-                out["cluster_id"] = argv[3];
-                out["error"] = "Invalid integer cluster_id";
-                std::cout << out.dump() << '\n';
-                return 1;
-            }
-        }
-        return cmd_health(argv[2], cid);
-    }
-
-    std::cerr << "Unknown subcommand: " << subcmd << '\n';
-    print_usage(std::cerr);
-    return 2;
 }

@@ -5,7 +5,7 @@ SRC_DIR="${1:?Usage: zero_legacy_audit.sh <repo_root>}"
 PATTERN='lite3cpp::|l3kvg::|L3KV|lib/lite3-cpp|MockL3KVGServer'
 
 TARGETS=()
-for rel in include src tests telos CMakeLists.txt; do
+for rel in include src tests telos cmake CMakeLists.txt benchmarks/bench_morphekvg_micro.cpp; do
     if [ -e "${SRC_DIR}/${rel}" ]; then
         TARGETS+=("${SRC_DIR}/${rel}")
     fi
@@ -26,7 +26,7 @@ if [ "${RC}" -eq 0 ]; then
     echo "${MATCHES}" >&2
     exit 1
 elif [ "${RC}" -eq 1 ]; then
-    echo "PASS: zero legacy identifiers in include/, src/, tests/, telos/, CMakeLists.txt"
+    echo "PASS: zero legacy identifiers in include/, src/, tests/, telos/, cmake/, CMakeLists.txt, benchmarks/bench_morphekvg_micro.cpp"
     exit 0
 else
     echo "ERROR: grep failed with rc=${RC}" >&2

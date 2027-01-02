@@ -21,6 +21,7 @@ TraceStepMatches(specularStep) ==
     /\ writeFiles' = specularStep.state.writeFiles
     /\ writeBytes' = specularStep.state.writeBytes
     /\ seq' = specularStep.state.seq
+    /\ prevSeq' = specularStep.state.prevSeq
     /\ batchVersion' = specularStep.state.batchVersion
     /\ indexVersion' = specularStep.state.indexVersion
     /\ ticketActive' = specularStep.state.ticketActive
