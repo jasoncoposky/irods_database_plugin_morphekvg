@@ -1,6 +1,7 @@
 #include "irods/morphekvg/catalog_store.hpp"
 #include "morphekvg_test_fixture.hpp"
 
+#include "irods/genquery2_builder.hpp"
 #include "irods/rodsErrorTable.h"
 
 #include <dendron/modelcheck_tla.hpp>
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1117,6 +1119,111 @@ TEST(CatalogSpecularTest, TicketMigrationPreservationAndConcurrentDeleteNoResurr
     EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:wfc:" + del_hex).has_value());
     EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:wbc:" + del_hex).has_value());
 
+    // 2b. Concurrent delete on a MIGRATED ticket (missing tkt:* raw keys) across multiple rounds
+    //     MUST NEVER resurrect the ticket node OR leave orphaned tkt:* keys behind!
+    for (int round = 0; round < 5; ++round) {
+        const std::string tkt_name = "del_mig_race_tkt_" + std::to_string(round);
+        ASSERT_TRUE(store.create_ticket(0, tkt_name, "write",
+                                        data_sid, EntityType::DataObject,
+                                        user_sid, "rods")
+                        .ok());
+        ASSERT_TRUE(store.modify_ticket(tkt_name, "uses", "100", "", "rods", true).ok());
+        ASSERT_TRUE(store.modify_ticket(tkt_name, "write-file", "100", "", "rods", true).ok());
+        ASSERT_TRUE(store.modify_ticket(tkt_name, "write-byte", "100000", "", "rods", true).ok());
+        const snowflake_id_t dm_sid =
+            store.resolve_id_from_index(EntityType::Ticket, "str", tkt_name);
+        ASSERT_NE(dm_sid, snowflake_id_t{0});
+        const std::string dm_hex = format_hex64(dm_sid);
+
+        // Strip tkt:* raw keys to simulate a pre-upgrade migrated ticket
+        {
+            auto buf = store.get_client()->get_node_payload(1, dm_sid);
+            ASSERT_TRUE(buf.has_value());
+            buf->set_i64(0, "uc"_hk, 2);
+            buf->set_i64(0, "wbc"_hk, 100);
+            morphekvg::MutationBatch strip;
+            strip.put_node(dm_sid, *buf);
+            strip.del_raw("tkt:uc:" + dm_hex);
+            strip.del_raw("tkt:wfc:" + dm_hex);
+            strip.del_raw("tkt:wbc:" + dm_hex);
+            ASSERT_TRUE(store.get_client()->execute_batch(1, strip));
+        }
+
+        std::atomic<int> dm_ready{0};
+        std::atomic<bool> dm_go{false};
+        std::atomic<int> dm_unexpected{0};
+        std::vector<std::thread> dm_threads;
+        for (int t = 0; t < 3; ++t) {
+            dm_threads.emplace_back([&, t]() {
+                CatalogStore w(cfg);
+                if (!w.connect().ok()) {
+                    dm_unexpected.fetch_add(1);
+                    dm_ready.fetch_add(1);
+                    return;
+                }
+                dm_ready.fetch_add(1);
+                while (!dm_go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 15; ++i) {
+                    irods::error e = SUCCESS();
+                    if (t == 0) {
+                        e = w.increment_ticket_uses(tkt_name, did + static_cast<uint64_t>(i));
+                    } else if (t == 1) {
+                        e = w.update_ticket_write_bytes(tkt_name, data_sid, 10);
+                    } else {
+                        e = w.modify_ticket(tkt_name, "add", "host",
+                                            "10.1." + std::to_string(round) + "." + std::to_string(i),
+                                            "rods", true);
+                    }
+                    if (!e.ok() && e.code() != CAT_TICKET_INVALID &&
+                        e.code() != CAT_TICKET_USES_EXCEEDED &&
+                        e.code() != CAT_TICKET_WRITE_USES_EXCEEDED &&
+                        e.code() != CAT_TICKET_WRITE_BYTES_EXCEEDED) {
+                        dm_unexpected.fetch_add(1);
+                    }
+                }
+            });
+        }
+        dm_threads.emplace_back([&]() {
+            CatalogStore deleter(cfg);
+            if (!deleter.connect().ok()) {
+                dm_unexpected.fetch_add(1);
+                dm_ready.fetch_add(1);
+                return;
+            }
+            dm_ready.fetch_add(1);
+            while (!dm_go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::yield();
+            auto derr = deleter.delete_ticket(tkt_name, "rods", true);
+            if (!derr.ok()) {
+                dm_unexpected.fetch_add(1);
+            }
+        });
+
+        while (dm_ready.load(std::memory_order_acquire) < 4) {
+            std::this_thread::yield();
+        }
+        dm_go.store(true, std::memory_order_release);
+        for (auto& th : dm_threads) {
+            th.join();
+        }
+
+        EXPECT_EQ(dm_unexpected.load(), 0) << "round=" << round;
+        EXPECT_EQ(store.resolve_id_from_index(EntityType::Ticket, "str", tkt_name),
+                  snowflake_id_t{0}) << "round=" << round;
+        EXPECT_FALSE(store.get_client()->get_node_payload(1, dm_sid).has_value())
+            << "Migrated ticket node resurrected on round=" << round;
+        EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:uc:" + dm_hex).has_value())
+            << "Orphaned tkt:uc key left behind on round=" << round;
+        EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:wfc:" + dm_hex).has_value())
+            << "Orphaned tkt:wfc key left behind on round=" << round;
+        EXPECT_FALSE(store.get_client()->get_raw_key(1, "tkt:wbc:" + dm_hex).has_value())
+            << "Orphaned tkt:wbc key left behind on round=" << round;
+    }
+
     // 3. Same-store concurrent writes to identical (sid, data_id) MUST NOT double-count wfc
     ASSERT_TRUE(store.create_ticket(0, "sess_dedup_tkt", "write",
                                     data_sid, EntityType::DataObject,
@@ -1156,6 +1263,174 @@ TEST(CatalogSpecularTest, TicketMigrationPreservationAndConcurrentDeleteNoResurr
         ASSERT_TRUE(buf.has_value());
         EXPECT_EQ(buf->view().try_get_i64(0, "uc"_hk).value_or(-1), 4);
         EXPECT_EQ(buf->view().try_get_i64(0, "wfc"_hk).value_or(-1), 1);
+    }
+
+    // 3b. Exhausted write-file limit MUST fail before touching uc (no transient uc pressure)
+    EXPECT_EQ(store.increment_ticket_uses("sess_dedup_tkt", did + 1).code(),
+              CAT_TICKET_WRITE_USES_EXCEEDED);
+    {
+        auto buf = store.get_client()->get_node_payload(1, sess_sid);
+        ASSERT_TRUE(buf.has_value());
+        EXPECT_EQ(buf->view().try_get_i64(0, "uc"_hk).value_or(-1), 4);
+        EXPECT_EQ(buf->view().try_get_i64(0, "wfc"_hk).value_or(-1), 1);
+    }
+
+    // 4. Multi-client concurrent increment_ticket_uses + update_ticket_write_bytes + modify_ticket
+    //    across 4 separate CatalogStore instances: ZERO lost updates, monotonic payload counts,
+    //    and fresh GenQuery2 visibility (verifying server-side node cache invalidation on CasRaw).
+    ASSERT_TRUE(store.create_ticket(0, "mix_race_tkt", "write",
+                                    data_sid, EntityType::DataObject,
+                                    user_sid, "rods")
+                    .ok());
+    ASSERT_TRUE(store.modify_ticket("mix_race_tkt", "uses", "100", "", "rods", true).ok());
+    ASSERT_TRUE(store.modify_ticket("mix_race_tkt", "write-file", "100", "", "rods", true).ok());
+    ASSERT_TRUE(store.modify_ticket("mix_race_tkt", "write-byte", "100000", "", "rods", true).ok());
+    const snowflake_id_t mix_sid =
+        store.resolve_id_from_index(EntityType::Ticket, "str", "mix_race_tkt");
+    ASSERT_NE(mix_sid, snowflake_id_t{0});
+
+    // Prime server-side Engine node cache via GenQuery2 BEFORE concurrent CasRaw mutations
+    namespace b = irods::experimental::genquery2::builder;
+    const auto mix_sel_ast =
+        b::select({"TICKET_USES_COUNT", "TICKET_WRITE_BYTE_COUNT"})
+            .where(b::col("TICKET_STRING") == "mix_race_tkt")
+            .build_dendron();
+    {
+        ResultSet rs;
+        ASSERT_TRUE(store.execute_dendron_query_to_resultset(mix_sel_ast, rs).ok());
+        ASSERT_EQ(rs.row_count(), size_t{1});
+        EXPECT_EQ(rs.get_field(0, 0), "0");
+        EXPECT_EQ(rs.get_field(0, 1), "0");
+    }
+
+    std::atomic<int> mix_ready{0};
+    std::atomic<bool> mix_go{false};
+    std::atomic<int> mix_errors{0};
+    std::vector<std::thread> mix_threads;
+
+    // Client 0: 25 uses increments
+    mix_threads.emplace_back([&]() {
+        CatalogStore w(cfg);
+        if (!w.connect().ok()) {
+            mix_errors.fetch_add(1);
+            mix_ready.fetch_add(1);
+            return;
+        }
+        mix_ready.fetch_add(1);
+        while (!mix_go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 25; ++i) {
+            if (!w.increment_ticket_uses("mix_race_tkt", 0).ok()) {
+                mix_errors.fetch_add(1);
+            }
+        }
+    });
+    // Client 1: 25 write-byte updates of 10 bytes each (total 250)
+    mix_threads.emplace_back([&]() {
+        CatalogStore w(cfg);
+        if (!w.connect().ok()) {
+            mix_errors.fetch_add(1);
+            mix_ready.fetch_add(1);
+            return;
+        }
+        mix_ready.fetch_add(1);
+        while (!mix_go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 25; ++i) {
+            if (!w.update_ticket_write_bytes("mix_race_tkt", data_sid, 10).ok()) {
+                mix_errors.fetch_add(1);
+            }
+        }
+    });
+    // Client 2: 10 distinct host restriction additions via modify_ticket
+    mix_threads.emplace_back([&]() {
+        CatalogStore w(cfg);
+        if (!w.connect().ok()) {
+            mix_errors.fetch_add(1);
+            mix_ready.fetch_add(1);
+            return;
+        }
+        mix_ready.fetch_add(1);
+        while (!mix_go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 1; i <= 10; ++i) {
+            if (!w.modify_ticket("mix_race_tkt", "add", "host",
+                                 "10.0.1." + std::to_string(i), "rods", true)
+                     .ok()) {
+                mix_errors.fetch_add(1);
+            }
+        }
+    });
+    // Client 3: 10 distinct user restriction additions via modify_ticket
+    mix_threads.emplace_back([&]() {
+        CatalogStore w(cfg);
+        if (!w.connect().ok()) {
+            mix_errors.fetch_add(1);
+            mix_ready.fetch_add(1);
+            return;
+        }
+        mix_ready.fetch_add(1);
+        while (!mix_go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 1; i <= 10; ++i) {
+            if (!w.modify_ticket("mix_race_tkt", "add", "user",
+                                 "user_" + std::to_string(i), "rods", true)
+                     .ok()) {
+                mix_errors.fetch_add(1);
+            }
+        }
+    });
+
+    while (mix_ready.load(std::memory_order_acquire) < 4) {
+        std::this_thread::yield();
+    }
+    mix_go.store(true, std::memory_order_release);
+    for (auto& th : mix_threads) {
+        th.join();
+    }
+
+    EXPECT_EQ(mix_errors.load(), 0);
+    {
+        auto buf = store.get_client()->get_node_payload(1, mix_sid);
+        ASSERT_TRUE(buf.has_value());
+        EXPECT_EQ(buf->view().try_get_i64(0, "uc"_hk).value_or(-1), 25);
+        EXPECT_EQ(buf->view().try_get_i64(0, "wbc"_hk).value_or(-1), 250);
+    }
+    {
+        std::vector<std::pair<std::string, std::string>> hosts;
+        ASSERT_TRUE(store.get_ticket_restrictions("mix_race_tkt", "host", hosts).ok());
+        std::set<std::string> host_set;
+        for (const auto& [_, h] : hosts) {
+            host_set.insert(h);
+        }
+        EXPECT_EQ(host_set.size(), size_t{10});
+        for (int i = 1; i <= 10; ++i) {
+            EXPECT_EQ(host_set.count("10.0.1." + std::to_string(i)), size_t{1});
+        }
+
+        std::vector<std::pair<std::string, std::string>> users;
+        ASSERT_TRUE(store.get_ticket_restrictions("mix_race_tkt", "user", users).ok());
+        std::set<std::string> user_set;
+        for (const auto& [_, u] : users) {
+            user_set.insert(u);
+        }
+        EXPECT_EQ(user_set.size(), size_t{10});
+        for (int i = 1; i <= 10; ++i) {
+            EXPECT_EQ(user_set.count("user_" + std::to_string(i)), size_t{1});
+        }
+    }
+    // Verify GenQuery2 observes the exact CAS-updated counters (zero stale server node cache!)
+    {
+        CatalogStore::reset_caches();
+        ResultSet rs;
+        ASSERT_TRUE(store.execute_dendron_query_to_resultset(mix_sel_ast, rs).ok());
+        ASSERT_EQ(rs.row_count(), size_t{1});
+        EXPECT_EQ(rs.get_field(0, 0), "25");
+        EXPECT_EQ(rs.get_field(0, 1), "250");
     }
 }
 

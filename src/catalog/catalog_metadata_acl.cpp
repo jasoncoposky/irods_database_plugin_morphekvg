@@ -251,6 +251,104 @@ void cas_rollback_counter(CatalogImpl& impl, std::string_view counter_key, int64
     }
 }
 
+void purge_deleted_ticket_counters(CatalogImpl& impl, snowflake_id_t sid) noexcept {
+    try {
+        morphekvg::MutationBatch cleanup;
+        cleanup.del_raw(detail::ticket_counter_uc_key(sid));
+        cleanup.del_raw(detail::ticket_counter_wfc_key(sid));
+        cleanup.del_raw(detail::ticket_counter_wbc_key(sid));
+        (void)impl.rpc_execute_batch(impl.local_cluster(), cleanup);
+    } catch (...) {
+    }
+}
+
+struct TicketSyncRequirements {
+    bool require_uc = false;
+    bool require_wfc = false;
+    bool require_wbc = false;
+    int64_t min_uc = 0;
+    int64_t min_wfc = 0;
+    int64_t min_wbc = 0;
+    bool emit_trace = false;
+};
+
+template <typename MutateFn>
+irods::error cas_sync_ticket_node(CatalogImpl& impl,
+                                  snowflake_id_t sid,
+                                  const TicketSyncRequirements& req,
+                                  MutateFn&& mutate_fn) {
+    const std::string node_key(morphekvg::KeyBuilder::node_key(sid));
+    const std::string uc_key = detail::ticket_counter_uc_key(sid);
+    const std::string wfc_key = detail::ticket_counter_wfc_key(sid);
+    const std::string wbc_key = detail::ticket_counter_wbc_key(sid);
+
+    constexpr int kMaxCasRetries = 64;
+    for (int attempt = 0; attempt < kMaxCasRetries; ++attempt) {
+        auto raw_node = impl.rpc_get_node_payload_raw(impl.local_cluster(), sid);
+        if (!raw_node || raw_node->empty()) {
+            if (!impl.rpc_health(impl.local_cluster())) {
+                return ERROR(SYS_LIBRARY_ERROR,
+                             "MorpheKVG transport failure while reading ticket");
+            }
+            purge_deleted_ticket_counters(impl, sid);
+            return ERROR(CAT_TICKET_INVALID, "Ticket deleted concurrently");
+        }
+        if (!detail::is_valid_lite3_object(*raw_node)) {
+            return ERROR(SYS_LIBRARY_ERROR, "Corrupt ticket payload");
+        }
+        const uint64_t expected_hash = cas_content_hash(*raw_node);
+        if (expected_hash == 0) {
+            return ERROR(SYS_LIBRARY_ERROR, "Invalid empty ticket payload hash");
+        }
+
+        morphe::Buffer buf(reinterpret_cast<const uint8_t*>(raw_node->data()), raw_node->size());
+        if (auto merr = mutate_fn(buf); !merr.ok()) {
+            return merr;
+        }
+
+        const auto live_uc = read_atomic_counter(impl, uc_key);
+        const auto live_wfc = read_atomic_counter(impl, wfc_key);
+        const auto live_wbc = read_atomic_counter(impl, wbc_key);
+
+        if ((req.require_uc && !live_uc) ||
+            (req.require_wfc && !live_wfc) ||
+            (req.require_wbc && !live_wbc)) {
+            if (!impl.rpc_health(impl.local_cluster())) {
+                return ERROR(SYS_LIBRARY_ERROR,
+                             "MorpheKVG transport failure while reading ticket counters");
+            }
+            purge_deleted_ticket_counters(impl, sid);
+            return ERROR(CAT_TICKET_INVALID, "Ticket deleted concurrently");
+        }
+
+        const int64_t cur_payload_uc = buf.view().try_get_i64(0, "uc"_hk).value_or(0);
+        const int64_t cur_payload_wfc = buf.view().try_get_i64(0, "wfc"_hk).value_or(0);
+        const int64_t cur_payload_wbc = buf.view().try_get_i64(0, "wbc"_hk).value_or(0);
+
+        if (live_uc.has_value() || req.require_uc) {
+            buf.set_i64(0, "uc"_hk,
+                        std::max({cur_payload_uc, live_uc.value_or(0), req.min_uc}));
+        }
+        if (live_wfc.has_value() || req.require_wfc) {
+            buf.set_i64(0, "wfc"_hk,
+                        std::max({cur_payload_wfc, live_wfc.value_or(0), req.min_wfc}));
+        }
+        if (live_wbc.has_value() || req.require_wbc) {
+            buf.set_i64(0, "wbc"_hk,
+                        std::max({cur_payload_wbc, live_wbc.value_or(0), req.min_wbc}));
+        }
+        buf.set_str(0, "mt"_hk, detail::now_epoch_string());
+
+        morphekvg::MutationBatch batch;
+        batch.cas_raw(node_key, buf, expected_hash);
+        if (impl.commit_batch(batch, req.emit_trace)) {
+            return SUCCESS();
+        }
+        std::this_thread::yield();
+    }
+    return ERROR(SYS_LIBRARY_ERROR, "Ticket node CAS sync retries exhausted");
+}
+
 } // namespace
 
 // ============================================================================
@@ -1187,83 +1285,70 @@ irods::error CatalogStore::modify_ticket(std::string_view ticket_string,
     if (sid == 0) {
         return ERROR(CAT_TICKET_INVALID, "Ticket not found: " + std::string(ticket_string));
     }
-    std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
-    auto buf_opt = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
-    if (!buf_opt) {
-        return ERROR(CAT_TICKET_INVALID, "Ticket payload missing");
-    }
-    morphe::Buffer buf = std::move(*buf_opt);
-    const std::string owner(buf.view().try_get_str(0, "un"_hk).value_or(""));
-    if (!is_admin && (calling_user.empty() || owner.empty() || calling_user != owner)) {
-        return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Not authorized to modify ticket");
-    }
 
-    auto edit_csv_field = [&](const morphe::HashedKey& hk, bool add, std::string_view val) {
-        auto items = detail::split_csv(buf.view().try_get_str(0, hk).value_or(""));
-        if (add) {
-            if (std::find(items.begin(), items.end(), val) == items.end()) {
-                items.emplace_back(val);
+    TicketSyncRequirements sync_req{};
+    sync_req.emit_trace = true;
+    return cas_sync_ticket_node(
+        *impl_,
+        sid,
+        sync_req,
+        [&](morphe::Buffer& buf) -> irods::error {
+            const std::string owner(buf.view().try_get_str(0, "un"_hk).value_or(""));
+            if (!is_admin && (calling_user.empty() || owner.empty() || calling_user != owner)) {
+                return ERROR(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "Not authorized to modify ticket");
             }
-        } else {
-            items.erase(std::remove(items.begin(), items.end(), val), items.end());
-        }
-        buf.set_str(0, hk, detail::join_csv(items));
-    };
 
-    if (op == "add" || op == "remove") {
-        if (arg2.empty() || arg2.find(',') != std::string_view::npos) {
-            return ERROR(CAT_INVALID_ARGUMENT,
-                         "Ticket restriction value cannot be empty or contain ','");
-        }
-        const bool is_add = (op == "add");
-        if (arg1 == "host") {
-            edit_csv_field("h"_hk, is_add, arg2);
-        } else if (arg1 == "user") {
-            edit_csv_field("au"_hk, is_add, arg2);
-        } else if (arg1 == "group") {
-            edit_csv_field("ag"_hk, is_add, arg2);
-        } else {
-            return ERROR(CAT_INVALID_ARGUMENT, "Unknown ticket restriction type: " + std::string(arg1));
-        }
-    } else if (op == "uses") {
-        auto v = detail::parse_i64_dec(arg1);
-        if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid uses limit");
-        buf.set_i64(0, "ul"_hk, *v);
-    } else if (op == "write-file") {
-        auto v = detail::parse_i64_dec(arg1);
-        if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-file limit");
-        buf.set_i64(0, "wfl"_hk, *v);
-    } else if (op == "write-byte") {
-        auto v = detail::parse_i64_dec(arg1);
-        if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-byte limit");
-        buf.set_i64(0, "wbl"_hk, *v);
-    } else if (op == "expire") {
-        if (!arg1.empty() && !parse_ticket_expiry_epoch(arg1).has_value()) {
-            return ERROR(CAT_INVALID_ARGUMENT,
-                         "Invalid ticket expiration timestamp: " + std::string(arg1));
-        }
-        buf.set_str(0, "ex"_hk, arg1);
-    } else {
-        return ERROR(CAT_INVALID_ARGUMENT, "Unknown ticket modify op: " + std::string(op));
-    }
+            auto edit_csv_field = [&](const morphe::HashedKey& hk, bool add, std::string_view val) {
+                auto items = detail::split_csv(buf.view().try_get_str(0, hk).value_or(""));
+                if (add) {
+                    if (std::find(items.begin(), items.end(), val) == items.end()) {
+                        items.emplace_back(val);
+                    }
+                } else {
+                    items.erase(std::remove(items.begin(), items.end(), val), items.end());
+                }
+                buf.set_str(0, hk, detail::join_csv(items));
+            };
 
-    // Sync live atomic counters verbatim without clamping down to a newly lowered limit
-    if (const auto live_uc = read_atomic_counter(*impl_, detail::ticket_counter_uc_key(sid))) {
-        buf.set_i64(0, "uc"_hk, *live_uc);
-    }
-    if (const auto live_wfc = read_atomic_counter(*impl_, detail::ticket_counter_wfc_key(sid))) {
-        buf.set_i64(0, "wfc"_hk, *live_wfc);
-    }
-    if (const auto live_wbc = read_atomic_counter(*impl_, detail::ticket_counter_wbc_key(sid))) {
-        buf.set_i64(0, "wbc"_hk, *live_wbc);
-    }
-    buf.set_str(0, "mt"_hk, detail::now_epoch_string());
-    morphekvg::MutationBatch batch;
-    batch.put_node(sid, buf);
-    if (!impl_->commit_batch(batch)) {
-        return ERROR(SYS_LIBRARY_ERROR, "Failed to modify ticket");
-    }
-    return SUCCESS();
+            if (op == "add" || op == "remove") {
+                if (arg2.empty() || arg2.find(',') != std::string_view::npos) {
+                    return ERROR(CAT_INVALID_ARGUMENT,
+                                 "Ticket restriction value cannot be empty or contain ','");
+                }
+                const bool is_add = (op == "add");
+                if (arg1 == "host") {
+                    edit_csv_field("h"_hk, is_add, arg2);
+                } else if (arg1 == "user") {
+                    edit_csv_field("au"_hk, is_add, arg2);
+                } else if (arg1 == "group") {
+                    edit_csv_field("ag"_hk, is_add, arg2);
+                } else {
+                    return ERROR(CAT_INVALID_ARGUMENT,
+                                 "Unknown ticket restriction type: " + std::string(arg1));
+                }
+            } else if (op == "uses") {
+                auto v = detail::parse_i64_dec(arg1);
+                if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid uses limit");
+                buf.set_i64(0, "ul"_hk, *v);
+            } else if (op == "write-file") {
+                auto v = detail::parse_i64_dec(arg1);
+                if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-file limit");
+                buf.set_i64(0, "wfl"_hk, *v);
+            } else if (op == "write-byte") {
+                auto v = detail::parse_i64_dec(arg1);
+                if (!v || *v < 0) return ERROR(CAT_INVALID_ARGUMENT, "Invalid write-byte limit");
+                buf.set_i64(0, "wbl"_hk, *v);
+            } else if (op == "expire") {
+                if (!arg1.empty() && !parse_ticket_expiry_epoch(arg1).has_value()) {
+                    return ERROR(CAT_INVALID_ARGUMENT,
+                                 "Invalid ticket expiration timestamp: " + std::string(arg1));
+                }
+                buf.set_str(0, "ex"_hk, arg1);
+            } else {
+                return ERROR(CAT_INVALID_ARGUMENT, "Unknown ticket modify op: " + std::string(op));
+            }
+            return SUCCESS();
+        });
 }
 
 irods::error CatalogStore::get_ticket_restrictions(
@@ -1537,26 +1622,22 @@ irods::error CatalogStore::update_ticket_write_bytes(std::string_view ticket_str
     }
     const int64_t new_wbc = cas_res.new_val;
 
-    // Synchronize the ticket node payload so GenQuery2 views observe the updated counter
+    // Synchronize the ticket node payload via cross-client CAS (zero resurrection/regression)
     {
-        std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
-        auto latest_buf = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
-        if (!latest_buf) {
-            cas_rollback_counter(*impl_, wbc_key, bytes);
-            return ERROR(CAT_TICKET_INVALID, "Ticket deleted concurrently");
-        }
-        morphe::Buffer buf = std::move(*latest_buf);
-        const int64_t latest_payload_wbc = buf.view().try_get_i64(0, "wbc"_hk).value_or(0);
-        const int64_t live_wbc = read_atomic_counter(*impl_, wbc_key).value_or(new_wbc);
-        const int64_t synced_wbc = std::max({latest_payload_wbc, new_wbc, live_wbc});
-        buf.set_i64(0, "wbc"_hk, synced_wbc);
-        buf.set_str(0, "mt"_hk, detail::now_epoch_string());
-
-        morphekvg::MutationBatch batch;
-        batch.put_node(sid, buf);
-        if (!impl_->commit_batch(batch, /*emit_trace=*/false)) {
-            cas_rollback_counter(*impl_, wbc_key, bytes);
-            return ERROR(SYS_LIBRARY_ERROR, "Failed to update ticket write bytes");
+        TicketSyncRequirements sync_req{};
+        sync_req.require_wbc = true;
+        sync_req.min_wbc = new_wbc;
+        sync_req.emit_trace = false;
+        auto sync_err = cas_sync_ticket_node(
+            *impl_,
+            sid,
+            sync_req,
+            [](morphe::Buffer&) -> irods::error { return SUCCESS(); });
+        if (!sync_err.ok()) {
+            if (sync_err.code() != CAT_TICKET_INVALID) {
+                cas_rollback_counter(*impl_, wbc_key, bytes);
+            }
+            return sync_err;
         }
     }
     impl_->trace_record_write_bytes(new_wbc);
@@ -1581,26 +1662,6 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
 
     const std::string uc_key = detail::ticket_counter_uc_key(sid);
     const std::string wfc_key = detail::ticket_counter_wfc_key(sid);
-
-    const CasCounterResult uc_res = cas_advance_counter(
-        *impl_,
-        sid,
-        uc_key,
-        "uc"_hk,
-        1,
-        [&](int64_t cur_uc) noexcept {
-            return kernels::ticket_check_uses(cur_uc, ul);
-        });
-    if (uc_res.status == CasCounterStatus::Deleted) {
-        return ERROR(CAT_TICKET_INVALID, uc_res.msg);
-    }
-    if (uc_res.status == CasCounterStatus::LimitExceeded) {
-        return ERROR(CAT_TICKET_USES_EXCEEDED, "Ticket uses limit exceeded");
-    }
-    if (uc_res.status != CasCounterStatus::Ok) {
-        return ERROR(SYS_LIBRARY_ERROR, uc_res.msg);
-    }
-    const int64_t new_uc = uc_res.new_val;
 
     std::string sess_key;
     bool should_record_session_file = false;
@@ -1633,6 +1694,8 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
         }
     } session_claim{impl_.get(), &sess_key, false};
 
+    // Advance wfc BEFORE uc for write tickets on a first-in-session file so an exhausted
+    // write-file limit never creates transient CAT_TICKET_USES_EXCEEDED pressure on callers.
     if (ttype == "write" && data_id != 0) {
         sess_key = format_hex64(sid) + ":" + std::to_string(data_id);
         {
@@ -1657,50 +1720,65 @@ irods::error CatalogStore::increment_ticket_uses(std::string_view ticket_str, ui
                 [&](int64_t cur_wfc) noexcept {
                     return kernels::ticket_check_write_files(cur_wfc, wfl);
                 });
+            if (wfc_res.status == CasCounterStatus::Deleted) {
+                purge_deleted_ticket_counters(*impl_, sid);
+                return ERROR(CAT_TICKET_INVALID, wfc_res.msg);
+            }
+            if (wfc_res.status == CasCounterStatus::LimitExceeded) {
+                return ERROR(CAT_TICKET_WRITE_USES_EXCEEDED, "Ticket write-file limit exceeded");
+            }
             if (wfc_res.status != CasCounterStatus::Ok) {
-                cas_rollback_counter(*impl_, uc_key, 1);
-                if (wfc_res.status == CasCounterStatus::Deleted) {
-                    return ERROR(CAT_TICKET_INVALID, wfc_res.msg);
-                }
-                if (wfc_res.status == CasCounterStatus::LimitExceeded) {
-                    return ERROR(CAT_TICKET_WRITE_USES_EXCEEDED, "Ticket write-file limit exceeded");
-                }
                 return ERROR(SYS_LIBRARY_ERROR, wfc_res.msg);
             }
             new_wfc = wfc_res.new_val;
         }
     }
 
-    // Synchronize the ticket node payload cleanly with live atomic counters
-    {
-        std::lock_guard<std::mutex> sync_lk(impl_->ticket_sync_mu);
-        auto latest_buf = impl_->rpc_get_node_payload(impl_->local_cluster(), sid);
-        if (!latest_buf) {
-            if (should_record_session_file) {
-                cas_rollback_counter(*impl_, wfc_key, 1);
-            }
-            cas_rollback_counter(*impl_, uc_key, 1);
-            return ERROR(CAT_TICKET_INVALID, "Ticket deleted concurrently");
+    const CasCounterResult uc_res = cas_advance_counter(
+        *impl_,
+        sid,
+        uc_key,
+        "uc"_hk,
+        1,
+        [&](int64_t cur_uc) noexcept {
+            return kernels::ticket_check_uses(cur_uc, ul);
+        });
+    if (uc_res.status != CasCounterStatus::Ok) {
+        if (uc_res.status == CasCounterStatus::Deleted) {
+            purge_deleted_ticket_counters(*impl_, sid);
+            return ERROR(CAT_TICKET_INVALID, uc_res.msg);
         }
-        morphe::Buffer buf = std::move(*latest_buf);
-        const int64_t latest_payload_uc = buf.view().try_get_i64(0, "uc"_hk).value_or(0);
-        const int64_t live_uc = read_atomic_counter(*impl_, uc_key).value_or(new_uc);
-        buf.set_i64(0, "uc"_hk, std::max({latest_payload_uc, new_uc, live_uc}));
         if (should_record_session_file) {
-            const int64_t latest_payload_wfc = buf.view().try_get_i64(0, "wfc"_hk).value_or(0);
-            const int64_t live_wfc = read_atomic_counter(*impl_, wfc_key).value_or(new_wfc);
-            buf.set_i64(0, "wfc"_hk, std::max({latest_payload_wfc, new_wfc, live_wfc}));
+            cas_rollback_counter(*impl_, wfc_key, 1);
         }
-        buf.set_str(0, "mt"_hk, detail::now_epoch_string());
+        if (uc_res.status == CasCounterStatus::LimitExceeded) {
+            return ERROR(CAT_TICKET_USES_EXCEEDED, "Ticket uses limit exceeded");
+        }
+        return ERROR(SYS_LIBRARY_ERROR, uc_res.msg);
+    }
+    const int64_t new_uc = uc_res.new_val;
 
-        morphekvg::MutationBatch batch;
-        batch.put_node(sid, buf);
-        if (!impl_->commit_batch(batch, /*emit_trace=*/false)) {
-            if (should_record_session_file) {
-                cas_rollback_counter(*impl_, wfc_key, 1);
+    // Synchronize the ticket node payload via cross-client CAS (zero resurrection/regression)
+    {
+        TicketSyncRequirements sync_req{};
+        sync_req.require_uc = true;
+        sync_req.min_uc = new_uc;
+        sync_req.require_wfc = should_record_session_file;
+        sync_req.min_wfc = new_wfc;
+        sync_req.emit_trace = false;
+        auto sync_err = cas_sync_ticket_node(
+            *impl_,
+            sid,
+            sync_req,
+            [](morphe::Buffer&) -> irods::error { return SUCCESS(); });
+        if (!sync_err.ok()) {
+            if (sync_err.code() != CAT_TICKET_INVALID) {
+                cas_rollback_counter(*impl_, uc_key, 1);
+                if (should_record_session_file) {
+                    cas_rollback_counter(*impl_, wfc_key, 1);
+                }
             }
-            cas_rollback_counter(*impl_, uc_key, 1);
-            return ERROR(SYS_LIBRARY_ERROR, "Failed to increment ticket uses");
+            return sync_err;
         }
     }
     session_claim.commit();
