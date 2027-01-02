@@ -12,7 +12,8 @@ iRODS 6 Hexagonal Database Plugin powered by the Z3-verified **MorpheKVG** Graph
 |---|---|---|
 | **Phase 1** | `project_morphekvg` Server, `RemoteClient`, `PropertyIndex` & Dendron Pushdown (`BytecodeVM` + `CompiledLens`) | **COMPLETE** (`project_morphekvg` `fe29882`) |
 | **Phase 2** | `irods` (`irods6`) → `project_morphe` + `project_dendron` Canonical `DATABASE_OP_EXECUTE_DENDRON_AST` & Fail-Closed DML | **COMPLETE** (`irods` `irods6` `1325fa752`) |
-| **Phase 3** | `irods_database_plugin_morphekvg` Modular Compiler, `CatalogStore`, Hexagonal Plugin (`libmorphekvg.so`), 22/22 Real-Server CTest Suites & Benchmarks | **COMPLETE** |
+| **Phase 3** | `irods_database_plugin_morphekvg` Modular Compiler, `CatalogStore`, Hexagonal Plugin (`libmorphekvg.so`), 31/31 Real-Server & Formal Verification CTest Suites & Benchmarks | **COMPLETE** |
+| **Unified Bar (U1–U5)** | Compiled Telos Core (`irods_db_telos`), Specular Dual-Loop TLC (`CatalogConcurrency.tla`), Zero-Alloc Hot Path, `irods-morphekvg-verify` CLI & Joint iRODS 6 Dual-Plugin Co-Existence (`libmorphekvg.so` + `libirods_rule_engine_plugin-dendron.so`) | **COMPLETE** |
 
 ---
 
@@ -89,18 +90,53 @@ Build outputs in `build/`:
 - `libmorphekvg.so` — primary iRODS database plugin
 - `libl3kvg.so` → `libmorphekvg.so` — drop-in compatibility symlink
 - `morphekvg_server` — self-contained MorpheKVG catalog server binary
+- `irods-morphekvg-verify` — standalone offline verification & health-probe CLI
 - `bench_morphekvg_micro` — standalone real-server microbenchmark executable
 
-### Run Full Real-Server Test Suite (22/22 Suites)
+### Run Full Real-Server & Formal Verification Test Suite (31/31 Suites)
 
-Every single CTest suite spawns a real ephemeral `morphekvg_server` subprocess on a free localhost port (zero mocks):
+Every catalog/plugin CTest suite spawns a real ephemeral `morphekvg_server` subprocess on a free localhost port (zero mocks):
 
 ```bash
 ctest --test-dir build --output-on-failure
 ```
 
-- **7 Core / Compiler / Catalog suites:** `test_core_models_and_fixture`, `test_dendron_compiler`, `test_z3_contradiction_short_circuit`, `test_catalog_entities_and_dml`, `test_property_index_avu_ranges`, `test_dendron_pushdown_and_lens`, `test_subtree_walk_and_batch_delete`
-- **15 Plugin suites (via real `dlopen` of `libmorphekvg.so` & `libl3kvg.so`):** `test_plugin_dendron_ast`, `test_plugin_identity`, `test_plugin_data`, `test_plugin_acls`, `test_plugin_metadata`, `test_plugin_collections`, `test_plugin_resources`, `test_plugin_federation`, `test_plugin_misc`, `test_plugin_environment`, `test_plugin_genquery2`, `test_repro_imkdir`, `test_repro_icp`, `test_e2e_lite3_zero_copy_benchmark`, `test_real_morphekvg_integration`
+- **8 Core / Compiler / Catalog / Hot-Path suites:** `test_core_models_and_fixture`, `test_dendron_compiler`, `test_z3_contradiction_short_circuit`, `test_catalog_entities_and_dml`, `test_property_index_avu_ranges`, `test_dendron_pushdown_and_lens`, `test_subtree_walk_and_batch_delete`, `test_zero_alloc_hot_path`
+- **16 Plugin suites (via real `dlopen` of `libmorphekvg.so`, `libl3kvg.so`, and co-resident `libirods_rule_engine_plugin-dendron.so`):** `test_plugin_dendron_ast`, `test_plugin_identity`, `test_plugin_data`, `test_plugin_acls`, `test_plugin_metadata`, `test_plugin_collections`, `test_plugin_resources`, `test_plugin_federation`, `test_plugin_misc`, `test_plugin_environment`, `test_plugin_genquery2`, `test_repro_imkdir`, `test_repro_icp`, `test_e2e_lite3_zero_copy_benchmark`, `test_real_morphekvg_integration`, `test_dual_plugin_coexistence`
+- **7 Formal Verification, Model Checking, CLI & Operational Parity suites:** `test_db_telos_verify`, `test_db_telos_differential`, `test_catalog_specular`, `modelcheck_catalog_concurrency`, `test_cli_verify`, `test_plugin_symbol`, `test_zero_legacy_audit`
+
+---
+
+## Unified Verification & Formal Proof Bar
+
+`irods_database_plugin_morphekvg` shares the unified formal verification, horizontal model checking, zero-allocation, and operational parity bar with `irods_rule_engine_plugin_dendron`:
+
+| Verification Layer | Scope & Artifact | CTest Target(s) | Verified Result |
+| --- | --- | --- | --- |
+| **Compiled Z3-Verified Telos AST Core** | [telos/modules/irods_db_core.telos](telos/modules/irods_db_core.telos) (`irods_db_ticket_check_uses`, `irods_db_ticket_check_write_files`, `irods_db_ticket_check_write_bytes`, `irods_db_validate_limit_offset`, `irods_db_normalize_access_rank`) linked via `TelosMacros.cmake` (`IRODS_DB_USE_TELOS=AUTO\|ON\|OFF`) | `test_db_telos_verify`, `test_db_telos_differential` | **94 VCs passed**, **0 failed** (`--strict-overflow`), **5/5 `strong`** exported C-ABI kernels, **0 uncontracted TCB** calls, 100% differential parity vs. C++ reference |
+| **Specular Dual-Loop Horizontal Model Checking** | [specs/tla/CatalogConcurrency.tla](specs/tla/CatalogConcurrency.tla) & [CatalogConcurrencyTrace.tla](specs/tla/CatalogConcurrencyTrace.tla) covering atomic CAS ticket consumption, collection migration, and concurrent subtree delete | `modelcheck_catalog_concurrency`, `test_catalog_specular` | **Loop B** exhaustive TLC PASS (**4,268** states generated, **900** distinct states, depth 17); **Counterexample → Telos IR v7 `@test` replay** (`ce_steps=5`, `buggy_rc=1`, `fixed_test_rc=0`, `verify_rc=0`); **Loop A** real `CatalogStore` NDJSON trace validation PASS (**7/7** = 100% action coverage); **Live 4-client CAS ticket linearizability** PASS (`uses=5/5`, `bytes=1000/1000`) |
+| **Zero-Allocation Hot Path** | Steady-state `BytecodeVM` predicate evaluation + `CompiledLens` zero-copy row projection | `test_zero_alloc_hot_path` | **0 heap allocations** across **1,000** steady-state `BytecodeVM` + `CompiledLens` evaluations |
+| **Standalone Offline Verification CLI** | `irods-morphekvg-verify` (`validate-config`, `compile-query`, `check-unsat`, `health`) | `test_cli_verify` | JSON output for config validation, Dendron pushdown plan inspection, Z3 UNSAT contradiction checks, and live `morphekvg_server` health probes |
+| **Symbol & Zero-Legacy Hygiene** | Exported `plugin_factory` symbol check (`nm -D`) + automated legacy identifier scan (`scripts/zero_legacy_audit.sh`) | `test_plugin_symbol`, `test_zero_legacy_audit` | Valid `plugin_factory` export; **0** legacy `lite3cpp::`/`l3kvg::`/`L3KV`/`lib/lite3-cpp`/`MockL3KVGServer` matches |
+| **Joint iRODS 6 Dual-Plugin Co-Existence** | Simultaneous `dlopen(..., RTLD_NOW \| RTLD_GLOBAL)` of `libmorphekvg.so` + `libirods_rule_engine_plugin-dendron.so` (both DB-first and REP-first load orders) + side-by-side CLI checks | `test_dual_plugin_coexistence` | **0** symbol/ODR conflicts, distinct `plugin_factory` resolution, live `DATABASE_OP_EXECUTE_DENDRON_AST` (SELECT + Z3 UNSAT) + fail-closed REP `rule_exists`/`list_rules`/`exec_rule` in the same process, clean teardown |
+
+### Standalone CLI Examples (`irods-morphekvg-verify`)
+
+```bash
+# Validate server_config.json database stanza offline
+./build/irods-morphekvg-verify validate-config /etc/irods/server_config.json
+
+# Inspect compiled Dendron pushdown plan (seed strategy, traversal hops, predicate & lens bytecode sizes)
+./build/irods-morphekvg-verify compile-query \
+  "SELECT DATA_NAME, RESC_NAME WHERE COLL_NAME = '/tempZone/home/rods' AND DATA_NAME = 'a.txt'"
+
+# Check whether a GenQuery2 predicate is provably UNSAT via Z3 (0-RPC short-circuit)
+./build/irods-morphekvg-verify check-unsat \
+  "SELECT DATA_NAME WHERE DATA_SIZE > '1000' AND DATA_SIZE < '500'"
+
+# Probe a live morphekvg_server endpoint
+./build/irods-morphekvg-verify health tcp://127.0.0.1:5555 1
+```
 
 ### Install & Packaging
 

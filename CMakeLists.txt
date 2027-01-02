@@ -502,6 +502,46 @@ add_test(NAME test_zero_legacy_audit
                  "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
+# 7. Joint Dual-Plugin Co-Existence Test (libmorphekvg.so + libirods_rule_engine_plugin-dendron.so)
+set(_default_rep_plugin_so "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/build_irods6/libirods_rule_engine_plugin-dendron.so")
+    set(_default_rep_plugin_so
+        "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/build_irods6/libirods_rule_engine_plugin-dendron.so")
+endif()
+set(IRODS_REP_PLUGIN_SO "${_default_rep_plugin_so}" CACHE FILEPATH
+    "Optional path to local iRODS 6 libirods_rule_engine_plugin-dendron.so for joint co-existence test")
+
+set(_default_rep_verify_cli "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/build_irods6/irods-dendron-verify")
+    set(_default_rep_verify_cli
+        "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/build_irods6/irods-dendron-verify")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/build/irods-dendron-verify")
+    set(_default_rep_verify_cli
+        "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/build/irods-dendron-verify")
+endif()
+set(IRODS_REP_VERIFY_CLI_BIN "${_default_rep_verify_cli}" CACHE FILEPATH
+    "Optional path to irods-dendron-verify CLI for side-by-side CLI verification test")
+
+set(_default_rep_hipaa_policy "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/policies/hipaa_irods.json")
+    set(_default_rep_hipaa_policy
+        "${CMAKE_CURRENT_SOURCE_DIR}/../irods_rule_engine_plugin_dendron/policies/hipaa_irods.json")
+endif()
+set(IRODS_REP_HIPAA_POLICY "${_default_rep_hipaa_policy}" CACHE FILEPATH
+    "Optional path to policies/hipaa_irods.json for side-by-side CLI verification test")
+
+add_morphekvg_plugin_test(test_dual_plugin_coexistence tests/test_dual_plugin_coexistence.cpp)
+target_include_directories(test_dual_plugin_coexistence SYSTEM PRIVATE
+    "${IRODS_DIR}/server/re/include"
+)
+target_compile_definitions(test_dual_plugin_coexistence PRIVATE
+    MORPHEKVG_VERIFY_CLI_BIN="$<TARGET_FILE:irods-morphekvg-verify>"
+    IRODS_REP_PLUGIN_SO_DEFAULT="${IRODS_REP_PLUGIN_SO}"
+    IRODS_REP_VERIFY_CLI_DEFAULT="${IRODS_REP_VERIFY_CLI_BIN}"
+    IRODS_REP_HIPAA_POLICY_DEFAULT="${IRODS_REP_HIPAA_POLICY}"
+)
+add_dependencies(test_dual_plugin_coexistence irods-morphekvg-verify)
+
 # ============================================================================
 # Standalone Real-Server Microbenchmark Executable
 # ============================================================================
